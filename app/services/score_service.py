@@ -1,13 +1,17 @@
 from __future__ import annotations
 
+from bisect import bisect_left, bisect_right
+from dataclasses import dataclass, field as dataclass_field
 from datetime import date
 from decimal import Decimal
 
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from app.services.latest_rows import latest_per_code
 from app.core.thresholds import get_thresholds
 from app.db.models import FundInfo, FundIndicator, FundNav, FundScore, Watchlist
+from app.services import indicator_service
 from app.services.indicator_service import latest_indicator
 from app.services.nav_service import decimal_or_none
 from app.services import correlation_service, fund_profile_service, holding_service, market_service, portfolio_service
@@ -275,19 +279,23 @@ def _watchlist_for(db: Session, fund_code: str) -> Watchlist | None:
     )
 
 
-def _fund_profile_context(db: Session, fund: FundInfo | None, watchlist: Watchlist | None) -> dict:
-    original_tracking_index = fund.tracking_index if fund else None
+def _fund_profile_context(
+    db: Session,
+    fund: FundInfo | None,
+    watchlist: Watchlist | None,
+    holding_industry: str | None = None,
+) -> dict:
+    """估值指数画像；纯读路径（不再在 GET 里写库回填 tracking_index）。"""
     profile = fund_profile_service.match_valuation_index(fund, watchlist)
-    if fund and fund.tracking_index and fund.tracking_index != original_tracking_index:
-        db.commit()
     if fund and profile.get("industry_exposure_source") != "tracking_index":
-        holdings = holding_service.latest_holding_industries(db, fund.fund_code)
-        if holdings:
-            top = holdings[0]
+        if holding_industry is None:
+            holdings = holding_service.latest_holding_industries(db, fund.fund_code)
+            holding_industry = holdings[0].industry if holdings else None
+        if holding_industry:
             profile["industry_exposure_source"] = "holding"
-            profile["industry_exposure"] = top.industry
-            if top.industry in fund_profile_service.INDUSTRY_VALUATION_FALLBACK:
-                code, name = fund_profile_service.INDUSTRY_VALUATION_FALLBACK[top.industry]
+            profile["industry_exposure"] = holding_industry
+            if holding_industry in fund_profile_service.INDUSTRY_VALUATION_FALLBACK:
+                code, name = fund_profile_service.INDUSTRY_VALUATION_FALLBACK[holding_industry]
                 profile["valuation_index_code"] = code
                 profile["valuation_index_name"] = name
     return profile
@@ -298,10 +306,11 @@ def _market_signal(
     fund: FundInfo | None = None,
     watchlist: Watchlist | None = None,
     context: list[dict] | None = None,
+    holding_industry: str | None = None,
 ) -> dict:
     thresholds = get_thresholds()
     context = context if context is not None else market_service.latest_market_context(db)
-    profile = _fund_profile_context(db, fund, watchlist)
+    profile = _fund_profile_context(db, fund, watchlist, holding_industry=holding_industry)
     valuation_index_code = profile.get("valuation_index_code")
     valuation_item = next(
         (item for item in context if valuation_index_code and item.get("index_code") == valuation_index_code),
@@ -516,20 +525,42 @@ def _peer_source_rows(db: Session) -> list:
     ).all()
 
 
+_PEER_METRICS: dict[str, bool] = {
+    "return_1y": True,
+    "max_drawdown_1y": True,
+    "volatility_1y": False,
+    "sharpe_1y": True,
+}
+
+
 def _peer_metric_percentiles(indicator: FundIndicator, peers: list[FundIndicator]) -> dict[str, float]:
-    metric_config = {
-        "return_1y": True,
-        "max_drawdown_1y": True,
-        "volatility_1y": False,
-        "sharpe_1y": True,
-    }
     percentiles: dict[str, float] = {}
-    for field, higher_is_better in metric_config.items():
+    for field, higher_is_better in _PEER_METRICS.items():
         values = [item for item in [_value(getattr(peer, field)) for peer in peers] if item is not None]
         value = _value(getattr(indicator, field))
         if value is not None and values:
             percentiles[field] = round(_percentile_rank(values, value, higher_is_better), 4)
     return percentiles
+
+
+def _sorted_metric_values(peers: list[FundIndicator]) -> dict[str, list[float]]:
+    """同类样本各指标的升序数组，供二分求百分位（O(log n) 替代 O(P) 扫描）。"""
+    return {
+        field: sorted(
+            value
+            for value in (_value(getattr(peer, field)) for peer in peers)
+            if value is not None
+        )
+        for field in _PEER_METRICS
+    }
+
+
+def _percentile_from_sorted(values: list[float], value: float, higher_is_better: bool) -> float:
+    """与 _percentile_rank 完全一致的并列语义（higher 时统计 <=，否则统计 >=）。"""
+    if not values:
+        return 0.5
+    count = bisect_right(values, value) if higher_is_better else len(values) - bisect_left(values, value)
+    return count / len(values)
 
 
 def _peer_comparison(
@@ -538,14 +569,20 @@ def _peer_comparison(
     indicator: FundIndicator | None,
     fund: FundInfo | None,
     peer_rows: list | None = None,
+    *,
+    watchlist: Watchlist | None = None,
+    peers: list[FundIndicator] | None = None,
+    metric_values: dict[str, list[float]] | None = None,
 ) -> dict:
+    """同类比较；批量场景由上下文传入 watchlist / 同类样本 / 预排序指标，避免逐基金查询与扫描。"""
     fund_code = fund_code.zfill(6)
-    watchlist = db.scalar(
-        select(Watchlist)
-        .where(Watchlist.fund_code == fund_code, Watchlist.is_active.is_(True))
-        .order_by(Watchlist.created_at.desc())
-        .limit(1)
-    )
+    if watchlist is None:
+        watchlist = db.scalar(
+            select(Watchlist)
+            .where(Watchlist.fund_code == fund_code, Watchlist.is_active.is_(True))
+            .order_by(Watchlist.created_at.desc())
+            .limit(1)
+        )
     peer_group = _peer_group_name(fund, watchlist)
     if not indicator:
         return {
@@ -557,12 +594,13 @@ def _peer_comparison(
             "peer_risk_flags": ["peer_indicator_missing"],
         }
 
-    rows = peer_rows if peer_rows is not None else _peer_source_rows(db)
-    peers = [
-        peer_indicator
-        for peer_indicator, peer_fund, peer_watchlist in rows
-        if _peer_group_name(peer_fund, peer_watchlist) == peer_group
-    ]
+    if peers is None:
+        rows = peer_rows if peer_rows is not None else _peer_source_rows(db)
+        peers = [
+            peer_indicator
+            for peer_indicator, peer_fund, peer_watchlist in rows
+            if _peer_group_name(peer_fund, peer_watchlist) == peer_group
+        ]
     peer_count = len(peers)
     if peer_count < 3:
         return {
@@ -574,7 +612,17 @@ def _peer_comparison(
             "peer_risk_flags": [],
         }
 
-    metric_percentiles = _peer_metric_percentiles(indicator, peers)
+    if metric_values is not None:
+        metric_percentiles = {}
+        for field, higher_is_better in _PEER_METRICS.items():
+            value = _value(getattr(indicator, field))
+            values = metric_values.get(field, [])
+            if value is not None and values:
+                metric_percentiles[field] = round(
+                    _percentile_from_sorted(values, value, higher_is_better), 4
+                )
+    else:
+        metric_percentiles = _peer_metric_percentiles(indicator, peers)
     metrics = list(metric_percentiles.values())
     if not metrics:
         return {
@@ -974,6 +1022,18 @@ def latest_score(db: Session, fund_code: str) -> FundScore | None:
     )
 
 
+def latest_score_map(db: Session, fund_codes: list[str]) -> dict[str, FundScore]:
+    """每只基金的最新评分（一条窗口查询）。"""
+    codes = [code.zfill(6) for code in dict.fromkeys(fund_codes)]
+    return latest_per_code(
+        db,
+        FundScore,
+        FundScore.fund_code,
+        codes,
+        order_by=(FundScore.score_date.desc(), FundScore.id.desc()),
+    )
+
+
 def _nav_stats(db: Session, fund_code: str) -> dict:
     rows = db.execute(
         select(func.min(FundNav.nav_date), func.max(FundNav.nav_date)).where(FundNav.fund_code == fund_code.zfill(6))
@@ -981,6 +1041,104 @@ def _nav_stats(db: Session, fund_code: str) -> dict:
     first_nav_date, latest_nav_date = rows
     history_days = (latest_nav_date - first_nav_date).days if first_nav_date and latest_nav_date else None
     return {"history_days": history_days, "latest_nav_date": latest_nav_date}
+
+
+def _nav_stats_map(db: Session, codes: list[str]) -> dict[str, dict]:
+    rows = db.execute(
+        select(FundNav.fund_code, func.min(FundNav.nav_date), func.max(FundNav.nav_date))
+        .where(FundNav.fund_code.in_(codes))
+        .group_by(FundNav.fund_code)
+    ).all()
+    stats: dict[str, dict] = {}
+    for code, first_nav_date, latest_nav_date in rows:
+        history_days = (
+            (latest_nav_date - first_nav_date).days if first_nav_date and latest_nav_date else None
+        )
+        stats[code] = {"history_days": history_days, "latest_nav_date": latest_nav_date}
+    return stats
+
+
+def _watchlist_map(db: Session, codes: list[str]) -> dict[str, Watchlist]:
+    return latest_per_code(
+        db,
+        Watchlist,
+        Watchlist.fund_code,
+        codes,
+        order_by=(Watchlist.created_at.desc(), Watchlist.id.desc()),
+        extra_filters=(Watchlist.is_active.is_(True),),
+    )
+
+
+_EMPTY_NAV_STATS = {"history_days": None, "latest_nav_date": None}
+
+
+@dataclass
+class ScoreContext:
+    """一次评分请求的共享预取：所有逐基金查询改查表，同类百分位用预排序数组。"""
+
+    funds: dict[str, FundInfo] = dataclass_field(default_factory=dict)
+    indicators: dict[str, FundIndicator] = dataclass_field(default_factory=dict)
+    scores: dict[str, FundScore] = dataclass_field(default_factory=dict)
+    watchlists: dict[str, Watchlist] = dataclass_field(default_factory=dict)
+    nav_stats: dict[str, dict] = dataclass_field(default_factory=dict)
+    holding_industries: dict[str, str] = dataclass_field(default_factory=dict)
+    market_context: list[dict] = dataclass_field(default_factory=list)
+    portfolio_overview: dict = dataclass_field(default_factory=dict)
+    high_correlation_pairs: list[dict] = dataclass_field(default_factory=list)
+    peer_rows: list = dataclass_field(default_factory=list)
+    peers_by_group: dict[str, list[FundIndicator]] = dataclass_field(default_factory=dict)
+    peer_metric_values: dict[str, dict[str, list[float]]] = dataclass_field(default_factory=dict)
+
+    def fund(self, code: str) -> FundInfo | None:
+        return self.funds.get(code)
+
+    def indicator(self, code: str) -> FundIndicator | None:
+        return self.indicators.get(code)
+
+    def score(self, code: str) -> FundScore | None:
+        return self.scores.get(code)
+
+    def watchlist(self, code: str) -> Watchlist | None:
+        return self.watchlists.get(code)
+
+    def nav(self, code: str) -> dict:
+        return self.nav_stats.get(code, _EMPTY_NAV_STATS)
+
+    def holding_industry(self, code: str) -> str | None:
+        return self.holding_industries.get(code)
+
+    def peer_group(self, code: str, fund: FundInfo | None) -> tuple[str, list[FundIndicator], dict | None]:
+        group = _peer_group_name(fund, self.watchlist(code))
+        return group, self.peers_by_group.get(group, []), self.peer_metric_values.get(group)
+
+
+def build_score_context(db: Session, codes: list[str]) -> ScoreContext:
+    """一次性预取评分所需数据：约 10 条查询覆盖任意数量的基金。"""
+    normalized = [code.zfill(6) for code in dict.fromkeys(codes)]
+    funds = {
+        item.fund_code: item
+        for item in db.scalars(select(FundInfo).where(FundInfo.fund_code.in_(normalized)))
+    }
+    peer_rows = _peer_source_rows(db)
+    peers_by_group: dict[str, list[FundIndicator]] = {}
+    for peer_indicator, peer_fund, peer_watchlist in peer_rows:
+        peers_by_group.setdefault(_peer_group_name(peer_fund, peer_watchlist), []).append(peer_indicator)
+    return ScoreContext(
+        funds=funds,
+        indicators=indicator_service.latest_indicator_map(db, normalized),
+        scores=latest_score_map(db, normalized),
+        watchlists=_watchlist_map(db, normalized),
+        nav_stats=_nav_stats_map(db, normalized),
+        holding_industries=holding_service.latest_holding_industry_map(db, normalized),
+        market_context=market_service.latest_market_context(db),
+        portfolio_overview=portfolio_service.portfolio_overview(db),
+        high_correlation_pairs=correlation_service.high_correlation_pairs(db),
+        peer_rows=peer_rows,
+        peers_by_group=peers_by_group,
+        peer_metric_values={
+            group: _sorted_metric_values(peers) for group, peers in peers_by_group.items()
+        },
+    )
 
 
 def _score_to_dict(score: FundScore, fund_name: str | None = None) -> dict:
@@ -1008,16 +1166,32 @@ def score_payload(
     portfolio_overview: dict | None = None,
     high_correlation_pairs: list[dict] | None = None,
     peer_rows: list | None = None,
+    context: ScoreContext | None = None,
 ) -> dict | None:
     fund_code = fund_code.zfill(6)
-    score = latest_score(db, fund_code)
+    if context is not None:
+        score = context.score(fund_code)
+        fund = context.fund(fund_code)
+        indicator = context.indicator(fund_code)
+        watchlist = context.watchlist(fund_code)
+        nav_stats = context.nav(fund_code)
+        market_context = market_context or context.market_context
+        portfolio_overview = portfolio_overview or context.portfolio_overview
+        high_correlation_pairs = (
+            high_correlation_pairs if high_correlation_pairs is not None else context.high_correlation_pairs
+        )
+        peer_rows = peer_rows if peer_rows is not None else context.peer_rows
+    else:
+        score = latest_score(db, fund_code)
+        fund = db.scalar(select(FundInfo).where(FundInfo.fund_code == fund_code))
+        indicator = latest_indicator(db, fund_code)
+        watchlist = _watchlist_for(db, fund_code)
+        nav_stats = _nav_stats(db, fund_code)
     if not score:
         return None
-    fund = db.scalar(select(FundInfo).where(FundInfo.fund_code == fund_code))
-    indicator = latest_indicator(db, fund_code)
     payload = _score_to_dict(score, fund.fund_name if fund else None)
     if indicator:
-        fresh = score_indicator(indicator, fund, _nav_stats(db, fund_code))
+        fresh = score_indicator(indicator, fund, nav_stats)
         payload.update(
             {
                 "confidence_score": fresh["confidence_score"],
@@ -1038,11 +1212,28 @@ def score_payload(
                 "risk_flags": ["indicator_missing"],
             }
         )
+    if context is not None:
+        group, peers, metric_values = context.peer_group(fund_code, fund)
+        peer = _peer_comparison(
+            db,
+            fund_code,
+            indicator,
+            fund,
+            peer_rows,
+            watchlist=watchlist,
+            peers=peers,
+            metric_values=metric_values,
+        )
+        holding_industry = context.holding_industry(fund_code)
+    else:
+        peer = _peer_comparison(db, fund_code, indicator, fund, peer_rows, watchlist=watchlist)
+        holding_industry = None
     return _apply_context(
         payload,
-        market or _market_signal(db, fund, _watchlist_for(db, fund_code), market_context),
+        market
+        or _market_signal(db, fund, watchlist, market_context, holding_industry=holding_industry),
         _portfolio_fit(db, fund_code, portfolio_overview, high_correlation_pairs),
-        _peer_comparison(db, fund_code, indicator, fund, peer_rows),
+        peer,
     )
 
 
@@ -1082,25 +1273,12 @@ def top_scores(db: Session, limit: int = 20) -> list[FundScore]:
 
 
 def top_scores_by_strategy(db: Session, strategy: str = "default", limit: int = 20) -> list[dict]:
-    market_context = market_service.latest_market_context(db)
-    portfolio_overview = portfolio_service.portfolio_overview(db)
-    high_correlation_pairs = correlation_service.high_correlation_pairs(db)
-    peer_rows = _peer_source_rows(db)
-
     if strategy == "default":
+        top = top_scores(db, limit)
+        context = build_score_context(db, [item.fund_code for item in top])
         rows = []
-        for item in top_scores(db, limit):
-            payload = (
-                score_payload(
-                    db,
-                    item.fund_code,
-                    market_context=market_context,
-                    portfolio_overview=portfolio_overview,
-                    high_correlation_pairs=high_correlation_pairs,
-                    peer_rows=peer_rows,
-                )
-                or _score_to_dict(item)
-            )
+        for item in top:
+            payload = score_payload(db, item.fund_code, context=context) or _score_to_dict(item)
             payload.update(
                 {
                     "strategy": "default",
@@ -1132,17 +1310,36 @@ def top_scores_by_strategy(db: Session, strategy: str = "default", limit: int = 
         .outerjoin(FundInfo, FundInfo.fund_code == FundIndicator.fund_code)
     ).all()
 
+    context = build_score_context(db, [indicator.fund_code for indicator, _ in rows])
+
+    def _market_for(code: str, fund: FundInfo | None) -> dict:
+        return _market_signal(
+            db,
+            fund,
+            context.watchlist(code),
+            context.market_context,
+            holding_industry=context.holding_industry(code),
+        )
+
+    def _peer_for(code: str, indicator: FundIndicator, fund: FundInfo | None) -> dict:
+        _, peers, metric_values = context.peer_group(code, fund)
+        return _peer_comparison(
+            db, code, indicator, fund, context.peer_rows, peers=peers, metric_values=metric_values
+        )
+
     if strategy == "peer_relative":
         scored = []
         for indicator, fund in rows:
-            peer = _peer_comparison(db, indicator.fund_code, indicator, fund, peer_rows)
-            market = _market_signal(db, fund, _watchlist_for(db, indicator.fund_code), market_context)
-            base = score_indicator(indicator, fund, _nav_stats(db, indicator.fund_code))
+            peer = _peer_for(indicator.fund_code, indicator, fund)
+            market = _market_for(indicator.fund_code, fund)
+            base = score_indicator(indicator, fund, context.nav(indicator.fund_code))
             item = _apply_peer_relative_strategy(base, indicator, fund, peer)
             item = _apply_context(
                 item,
                 market,
-                _portfolio_fit(db, indicator.fund_code, portfolio_overview, high_correlation_pairs),
+                _portfolio_fit(
+                    db, indicator.fund_code, context.portfolio_overview, context.high_correlation_pairs
+                ),
                 peer,
             )
             scored.append(
@@ -1157,13 +1354,17 @@ def top_scores_by_strategy(db: Session, strategy: str = "default", limit: int = 
 
     scored = []
     for indicator, fund in rows:
-        market = _market_signal(db, fund, _watchlist_for(db, indicator.fund_code), market_context)
-        item = score_indicator_with_strategy(indicator, fund, strategy, _nav_stats(db, indicator.fund_code))
+        market = _market_for(indicator.fund_code, fund)
+        item = score_indicator_with_strategy(
+            indicator, fund, strategy, context.nav(indicator.fund_code)
+        )
         item = _apply_context(
             item,
             market,
-            _portfolio_fit(db, indicator.fund_code, portfolio_overview, high_correlation_pairs),
-            _peer_comparison(db, indicator.fund_code, indicator, fund, peer_rows),
+            _portfolio_fit(
+                db, indicator.fund_code, context.portfolio_overview, context.high_correlation_pairs
+            ),
+            _peer_for(indicator.fund_code, indicator, fund),
         )
         scored.append(
             {

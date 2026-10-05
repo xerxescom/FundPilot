@@ -8,6 +8,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.db.models import FundIndicator, FundNav, Watchlist
+from app.services.latest_rows import latest_per_code
 from app.services.nav_service import decimal_or_none
 
 
@@ -99,6 +100,18 @@ def latest_indicator(db: Session, fund_code: str) -> FundIndicator | None:
         .where(FundIndicator.fund_code == fund_code.zfill(6))
         .order_by(FundIndicator.calc_date.desc())
         .limit(1)
+    )
+
+
+def latest_indicator_map(db: Session, fund_codes: list[str]) -> dict[str, FundIndicator]:
+    """每只基金的最新指标（一条窗口查询，供批量场景复用）。"""
+    codes = [code.zfill(6) for code in dict.fromkeys(fund_codes)]
+    return latest_per_code(
+        db,
+        FundIndicator,
+        FundIndicator.fund_code,
+        codes,
+        order_by=(FundIndicator.calc_date.desc(), FundIndicator.id.desc()),
     )
 
 

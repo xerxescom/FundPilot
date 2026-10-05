@@ -1,4 +1,4 @@
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 
 from app.db.models import (
@@ -255,3 +255,32 @@ def test_sync_status_legacy_message_fallback_still_works(db_session):
 
     assert health["latest_sync_status"] == "success"
     assert health["latest_sync_date"] == date(2026, 5, 24)
+
+
+def test_batch_overview_matches_single_fund_health(db_session):
+    """批量聚合结果必须与逐基金计算完全一致（回归防线）。"""
+    for index, code in enumerate(("000001", "000002", "000003"), start=1):
+        db_session.add(Watchlist(fund_code=code, fund_name=f"基金{index}", is_active=True))
+        for offset in range(0, 40, 3):
+            db_session.add(
+                FundNav(
+                    fund_code=code,
+                    nav_date=date(2026, 1, 1) + timedelta(days=offset),
+                    unit_nav=Decimal("1") + Decimal(offset) / 1000,
+                    daily_return=Decimal("0.001") if offset % 6 == 0 else None,
+                )
+            )
+        db_session.add(
+            FundIndicator(fund_code=code, calc_date=date(2026, 2, 9), return_1y=Decimal("0.1"))
+        )
+    # 000003 额外加一段远期净值，制造时间断档（库里 (code, date) 唯一，重复日期只在存量数据里出现）
+    db_session.add(FundNav(fund_code="000003", nav_date=date(2026, 5, 1), unit_nav=Decimal("1.2")))
+    db_session.commit()
+
+    overview = data_health_overview(db_session, today=date(2026, 5, 10))
+
+    for item in overview["funds"]:
+        single = fund_data_health(db_session, item["fund_code"], today=date(2026, 5, 10))
+        assert item == single
+    assert overview["gap_count"] >= 1
+    assert overview["duplicate_date_count"] == 0

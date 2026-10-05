@@ -7,7 +7,7 @@ Vue 前端位于 `frontend/`，是 FundPilot 的唯一前端工作台。所有�
 | `/` | `/api/v1/dashboard/today` | 今日待办、关键风险、数据状态、未读预警、日报摘要、市场概览 |
 | `/data-health` | `/api/v1/data/health`, `/api/v1/data/reconcile/{fund_code}` | 健康指标、基金明细、数据源对账（结构化差异表：日期/双源净值/差值/结论标签） |
 | `/market` | `/api/v1/market/context`, `/api/v1/market/sync` | 指数指标卡、市场表、同步按钮；未同步时给出可操作空态 |
-| `/watchlist` | `/api/v1/watchlist`, `/api/v1/funds/{code}/analysis-status`, `/api/v1/funds/{code}/analyze` | 添加、列表、移除、分析状态、一键分析 |
+| `/watchlist` | `/api/v1/watchlist`, `/api/v1/watchlist/analysis-status`, `/api/v1/funds/{code}/analyze` | 添加、列表、移除、分析状态（批量端点一次取回）、一键分析 |
 | `/portfolio` | `/api/v1/portfolio/*`, `/api/v1/portfolio/diagnosis` | 买入记录、持仓汇总、组合指标、持仓饼图、组合诊断；账户面板含 TWR/XIRR 收益口径、基准对比与视图切换；CSV 导入批次支持整批回滚 |
 | `/funds/:fundCode?` | `/api/v1/funds/{code}/*` | 基金档案、分析流程、净值/回撤/涨跌图、指标和评分；局部板块失败时给出可重试提示而不清空页面 |
 | `/compare` | `/api/v1/funds/compare`, `/api/v1/research/*` | 2-5 只基金对比、风险收益散点、行业汇总 |

@@ -6,6 +6,7 @@ from datetime import date
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.services.latest_rows import latest_per_code
 from app.core.config import get_settings
 from app.db.models import AIReport, AlertEvent, FundIndicator, FundInfo, FundScore, Watchlist
 from app.services import (
@@ -320,6 +321,19 @@ def latest_fund_report(db: Session, fund_code: str) -> AIReport | None:
         .where(AIReport.report_type == "fund", AIReport.target_code == fund_code.zfill(6))
         .order_by(AIReport.created_at.desc())
         .limit(1)
+    )
+
+
+def latest_fund_report_map(db: Session, fund_codes: list[str]) -> dict[str, AIReport]:
+    """每只基金的最新解释报告（一条窗口查询）。"""
+    codes = [code.zfill(6) for code in dict.fromkeys(fund_codes)]
+    return latest_per_code(
+        db,
+        AIReport,
+        AIReport.target_code,
+        codes,
+        order_by=(AIReport.created_at.desc(), AIReport.id.desc()),
+        extra_filters=(AIReport.report_type == "fund",),
     )
 
 

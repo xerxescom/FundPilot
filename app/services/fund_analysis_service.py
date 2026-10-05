@@ -1,22 +1,50 @@
 from __future__ import annotations
 
+from datetime import date
+
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.db.models import FundInfo
 from app.services import data_health_service, indicator_service, nav_service, score_service
-from app.services.ai.report_service import generate_fund_explanation, latest_fund_report
+from app.services.ai.report_service import generate_fund_explanation, latest_fund_report_map
 
 
 def analysis_status(db: Session, fund_code: str) -> dict:
-    fund_code = fund_code.zfill(6)
-    fund = db.scalar(select(FundInfo).where(FundInfo.fund_code == fund_code))
-    nav = nav_service.latest_nav(db, fund_code)
-    indicator = indicator_service.latest_indicator(db, fund_code)
-    score = score_service.latest_score(db, fund_code)
-    report = latest_fund_report(db, fund_code)
-    health = data_health_service.fund_data_health(db, fund_code)
+    return analysis_status_batch(db, [fund_code])[0]
 
+
+def analysis_status_batch(db: Session, fund_codes: list[str]) -> list[dict]:
+    """批量分析状态：约 6 条查询覆盖全部基金（自选页由 N 个请求降为 1 个）。"""
+    codes = list(dict.fromkeys(code.zfill(6) for code in fund_codes))
+    if not codes:
+        return []
+    funds = {
+        item.fund_code: item
+        for item in db.scalars(select(FundInfo).where(FundInfo.fund_code.in_(codes)))
+    }
+    navs = nav_service.latest_nav_map(db, codes)
+    indicators = indicator_service.latest_indicator_map(db, codes)
+    scores = score_service.latest_score_map(db, codes)
+    reports = latest_fund_report_map(db, codes)
+    health = data_health_service._health_rows(db, codes, date.today())
+    return [
+        _status_payload(
+            code,
+            funds.get(code),
+            navs.get(code),
+            indicators.get(code),
+            scores.get(code),
+            reports.get(code),
+            health[code],
+        )
+        for code in codes
+    ]
+
+
+def _status_payload(
+    fund_code: str, fund, nav, indicator, score, report, health: dict
+) -> dict:
     steps = [
         {"key": "nav", "label": "净值已同步", "done": nav is not None},
         {"key": "indicator", "label": "指标已计算", "done": indicator is not None},

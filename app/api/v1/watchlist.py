@@ -3,9 +3,16 @@ from sqlalchemy.orm import Session
 
 from app.db.session import get_db
 from app.schemas.watchlist import WatchlistCreate, WatchlistOut
-from app.services import nav_service, watchlist_service
+from app.services import fund_analysis_service, nav_service, watchlist_service
 
 router = APIRouter()
+
+
+@router.get("/analysis-status")
+def watchlist_analysis_status(db: Session = Depends(get_db)):
+    """批量返回自选基金的分析状态（替代前端逐基金请求）。"""
+    codes = [item.fund_code for item in watchlist_service.list_watchlist_items(db)]
+    return fund_analysis_service.analysis_status_batch(db, codes)
 
 
 @router.post("", response_model=WatchlistOut)

@@ -12,7 +12,15 @@
     </div>
 
     <div class="section panel">
-      <el-skeleton v-if="loading && !rows.length" :rows="6" animated />
+      <ErrorState v-if="loadError" title="自选列表加载失败" :message="loadError" :loading="loading" @retry="load" />
+      <el-skeleton v-else-if="loading && !rows.length" :rows="6" animated />
+      <EmptyState
+        v-else-if="!rows.length"
+        description="自选池为空，先在上方添加基金"
+        action-text="刷新"
+        :loading="loading"
+        @retry="load"
+      />
       <el-table v-else :data="rows" border stripe>
         <el-table-column prop="fund_code" label="基金代码" />
         <el-table-column prop="fund_name" label="基金名称" min-width="180" />
@@ -61,14 +69,18 @@ import { ElMessage } from "element-plus";
 import { computed, onMounted, reactive, ref } from "vue";
 import { useRouter } from "vue-router";
 
+import { errorMessage } from "../api/client";
 import { api } from "../api/fundpilot";
 import { scoreText } from "../api/format";
 import type { AnalysisStatus, WatchlistItem } from "../api/types";
+import EmptyState from "../components/EmptyState.vue";
+import ErrorState from "../components/ErrorState.vue";
 import TaskResultTable from "../components/TaskResultTable.vue";
 
 type WatchlistRow = WatchlistItem & { analysis_status?: AnalysisStatus };
 
 const loading = ref(false);
+const loadError = ref<string | null>(null);
 const router = useRouter();
 const rows = ref<WatchlistRow[]>([]);
 const syncCode = ref("");
@@ -84,14 +96,21 @@ const loadingText = computed(() => {
 
 async function load() {
   loading.value = true;
+  loadError.value = null;
   try {
-    const items = await api.watchlist();
-    rows.value = await Promise.all(
-      items.map(async (item) => ({
-        ...item,
-        analysis_status: (await api.analysisStatus(item.fund_code).catch(() => undefined)) as AnalysisStatus | undefined,
-      })),
-    );
+    // 批量端点一次取回全部分析状态（原先每只基金一个请求）
+    const [items, statuses] = await Promise.all([
+      api.watchlist({ skipErrorToast: true }),
+      api.watchlistAnalysisStatus({ skipErrorToast: true }),
+    ]);
+    const statusByCode = new Map(statuses.map((status) => [status.fund_code, status]));
+    rows.value = items.map((item) => ({
+      ...item,
+      analysis_status: statusByCode.get(item.fund_code) as AnalysisStatus | undefined,
+    }));
+  } catch (error) {
+    rows.value = [];
+    loadError.value = errorMessage(error);
   } finally {
     loading.value = false;
   }

@@ -355,6 +355,30 @@ def test_import_preview_commit_and_trace_api_contract(db_session):
     assert detail.id == preview["batch_id"]
 
 
+def test_watchlist_analysis_status_batch_api_contract(db_session):
+    from app.api.v1.watchlist import watchlist_analysis_status
+    from app.db.models import FundIndicator, FundInfo, FundNav
+
+    db_session.add(FundInfo(fund_code="000001", fund_name="甲基金", fund_type="混合型"))
+    db_session.add(FundInfo(fund_code="000002", fund_name="乙基金", fund_type="混合型"))
+    db_session.add(Watchlist(fund_code="000001", fund_name="甲基金", is_active=True))
+    db_session.add(Watchlist(fund_code="000002", fund_name="乙基金", is_active=True))
+    db_session.add(FundNav(fund_code="000001", nav_date=date(2026, 5, 20), unit_nav=Decimal("1.5")))
+    db_session.add(FundIndicator(fund_code="000001", calc_date=date(2026, 5, 20), return_1y=Decimal("0.1")))
+    db_session.commit()
+
+    rows = watchlist_analysis_status(db_session)
+
+    assert [row["fund_code"] for row in rows] == ["000001", "000002"]
+    first, second = rows
+    assert first["fund_name"] == "甲基金"
+    assert first["latest_nav_date"] == date(2026, 5, 20)
+    assert first["steps"][0]["done"] is True  # 净值已同步
+    assert first["status"] in {"indicator_ready", "score_ready", "nav_synced"}
+    assert second["status"] == "not_synced"
+    assert second["latest_nav_date"] is None
+
+
 def test_import_rollback_api_contract(db_session):
     import asyncio
     import io

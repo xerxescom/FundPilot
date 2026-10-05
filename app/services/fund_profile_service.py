@@ -116,7 +116,17 @@ def infer_profile_industry(fund_name: str | None, fund_type: str | None = None) 
     return fund_type
 
 
+def resolve_tracking_index(fund: FundInfo | None) -> str | None:
+    """纯推断：优先已存值，其次按名称/类型推断；不写库（读路径专用）。"""
+    if not fund:
+        return None
+    if fund.tracking_index:
+        return fund.tracking_index
+    return infer_tracking_index(fund.fund_name, fund.fund_type)
+
+
 def ensure_tracking_index(fund: FundInfo | None) -> str | None:
+    """带持久化的版本：净值同步等写路径使用（读路径用 resolve_tracking_index）。"""
     if not fund:
         return None
     if fund.tracking_index:
@@ -128,7 +138,7 @@ def ensure_tracking_index(fund: FundInfo | None) -> str | None:
 
 
 def match_valuation_index(fund: FundInfo | None, watchlist: Watchlist | None = None) -> dict:
-    tracking_index = ensure_tracking_index(fund)
+    tracking_index = resolve_tracking_index(fund)  # 读路径不写库（避免 GET 里 commit）
     if tracking_index in OFFSHORE_INDEXES:
         return {
             "tracking_index": tracking_index,

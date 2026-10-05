@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import date
 
 import pandas as pd
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.core.metrics import record_data_source_request
@@ -131,17 +131,66 @@ def sync_market_context(db: Session) -> dict[str, int | str]:
     return run_logged(db, "sync_market_context", _sync)
 
 
+def _recent_index_rows(db: Session, codes: list[str], limit: int = 60) -> dict[str, list[MarketIndexDaily]]:
+    """每个指数最近 N 条行情（一条窗口查询），按日期倒序。"""
+    if not codes:
+        return {}
+    ranked = (
+        select(
+            MarketIndexDaily.id.label("row_id"),
+            func.row_number()
+            .over(
+                partition_by=MarketIndexDaily.index_code,
+                order_by=(MarketIndexDaily.trade_date.desc(), MarketIndexDaily.id.desc()),
+            )
+            .label("rank"),
+        )
+        .where(MarketIndexDaily.index_code.in_(codes))
+        .subquery()
+    )
+    rows = db.scalars(
+        select(MarketIndexDaily)
+        .join(ranked, MarketIndexDaily.id == ranked.c.row_id)
+        .where(ranked.c.rank <= limit)
+        .order_by(MarketIndexDaily.index_code.asc(), MarketIndexDaily.trade_date.desc())
+    )
+    grouped: dict[str, list[MarketIndexDaily]] = {}
+    for row in rows:
+        grouped.setdefault(row.index_code, []).append(row)
+    return grouped
+
+
+def _latest_valuation_map(db: Session, codes: list[str]) -> dict[str, MarketValuationDaily]:
+    if not codes:
+        return {}
+    ranked = (
+        select(
+            MarketValuationDaily.id.label("row_id"),
+            func.row_number()
+            .over(
+                partition_by=MarketValuationDaily.index_code,
+                order_by=(MarketValuationDaily.trade_date.desc(), MarketValuationDaily.id.desc()),
+            )
+            .label("rank"),
+        )
+        .where(MarketValuationDaily.index_code.in_(codes))
+        .subquery()
+    )
+    rows = db.scalars(
+        select(MarketValuationDaily)
+        .join(ranked, MarketValuationDaily.id == ranked.c.row_id)
+        .where(ranked.c.rank == 1)
+    )
+    return {row.index_code: row for row in rows}
+
+
 def latest_market_context(db: Session) -> list[dict]:
+    codes = list(DEFAULT_MARKET_INDEXES)
+    rows_by_code = _recent_index_rows(db, codes)
+    valuations = _latest_valuation_map(db, codes)
     context = []
     for index_code, index_name in DEFAULT_MARKET_INDEXES.items():
-        rows = list(
-            db.scalars(
-                select(MarketIndexDaily)
-                .where(MarketIndexDaily.index_code == index_code)
-                .order_by(MarketIndexDaily.trade_date.desc())
-                .limit(60)
-            )
-        )
+        rows = rows_by_code.get(index_code, [])
         if not rows:
             context.append(
                 {
@@ -160,12 +209,7 @@ def latest_market_context(db: Session) -> list[dict]:
             continue
         latest = rows[0]
         oldest = rows[-1]
-        valuation = db.scalar(
-            select(MarketValuationDaily)
-            .where(MarketValuationDaily.index_code == index_code)
-            .order_by(MarketValuationDaily.trade_date.desc())
-            .limit(1)
-        )
+        valuation = valuations.get(index_code)
         return_1m = (
             float(latest.close / oldest.close - 1)
             if latest.close is not None and oldest.close is not None and oldest.close

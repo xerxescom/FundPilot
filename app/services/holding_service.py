@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import date
 
 import pandas as pd
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.data_source.akshare_client import AkshareFundDataSource
@@ -131,6 +131,35 @@ def sync_watchlist_holding_industries(db: Session) -> dict[str, int | str]:
         return result
 
     return run_logged(db, "sync_holding_industries", _sync)
+
+
+def latest_holding_industry_map(db: Session, fund_codes: list[str]) -> dict[str, str]:
+    """每只基金最新报告期的第一大行业（一条窗口查询，供评分等批量场景复用）。"""
+    codes = [code.zfill(6) for code in dict.fromkeys(fund_codes)]
+    if not codes:
+        return {}
+    ranked = (
+        select(
+            FundHoldingIndustry.id.label("row_id"),
+            func.row_number()
+            .over(
+                partition_by=FundHoldingIndustry.fund_code,
+                order_by=(
+                    FundHoldingIndustry.report_date.desc(),
+                    FundHoldingIndustry.weight.desc().nulls_last(),
+                ),
+            )
+            .label("rank"),
+        )
+        .where(FundHoldingIndustry.fund_code.in_(codes))
+        .subquery()
+    )
+    rows = db.scalars(
+        select(FundHoldingIndustry)
+        .join(ranked, FundHoldingIndustry.id == ranked.c.row_id)
+        .where(ranked.c.rank == 1)
+    )
+    return {row.fund_code: row.industry for row in rows}
 
 
 def latest_holding_industries(db: Session, fund_code: str) -> list[FundHoldingIndustry]:

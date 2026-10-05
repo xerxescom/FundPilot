@@ -13,6 +13,7 @@ from app.data_source.akshare_client import AkshareFundDataSource
 from app.data_source.eastmoney_client import EastmoneyFundDataSource
 from app.db.models import FundInfo, FundNav, Watchlist
 from app.services.fund_profile_service import infer_tracking_index
+from app.services.latest_rows import latest_per_code
 
 SOURCE_RETRY_COUNT = 2
 
@@ -215,4 +216,12 @@ def latest_nav(db: Session, fund_code: str) -> FundNav | None:
         .where(FundNav.fund_code == fund_code.zfill(6))
         .order_by(FundNav.nav_date.desc())
         .limit(1)
+    )
+
+
+def latest_nav_map(db: Session, fund_codes: list[str]) -> dict[str, FundNav]:
+    """每个基金代码的最新一行净值（一条窗口查询，供批量场景复用）。"""
+    codes = [code.zfill(6) for code in dict.fromkeys(fund_codes)]
+    return latest_per_code(
+        db, FundNav, FundNav.fund_code, codes, order_by=(FundNav.nav_date.desc(), FundNav.id.desc())
     )

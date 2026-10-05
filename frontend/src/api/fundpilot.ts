@@ -1,6 +1,7 @@
 import { apiClient, deleteJson, getJson, patchJson, postJson, putJson, type RequestOptions } from "./client";
 import type {
   AccountPerformance,
+  AnalysisStatus,
   AccountSummary,
   Alert,
   AnalyzeResult,
@@ -49,6 +50,8 @@ export const api = {
     postJson<AnalyzeResult>(`/funds/${code}/analyze`, undefined, { generate_report: generateReport }),
   analysisStatus: (code: string, options?: RequestOptions) =>
     getJson<unknown>(`/funds/${code}/analysis-status`, undefined, options),
+  watchlistAnalysisStatus: (options?: RequestOptions) =>
+    getJson<AnalysisStatus[]>("/watchlist/analysis-status", undefined, options),
   nav: (code: string, options?: RequestOptions) => getJson<FundNav[]>(`/funds/${code}/nav`, undefined, options),
   holdingStocks: (code: string, options?: RequestOptions) =>
     getJson<FundHoldingStock[]>(`/funds/${code}/holdings/stocks`, undefined, options),
@@ -123,9 +126,10 @@ export const api = {
     getJson<unknown>("/funds/compare", { codes: codes.join(",") }, options),
   industryOverview: (options?: RequestOptions) =>
     getJson<unknown[]>("/research/industry-overview", undefined, options),
-  riskReturn: () => getJson<unknown[]>("/research/risk-return"),
-  correlationMatrix: () => getJson<unknown>("/correlation/matrix"),
-  correlationPairs: () => getJson<unknown[]>("/correlation/pairs"),
+  correlationMatrix: (options?: RequestOptions) =>
+    getJson<unknown>("/correlation/matrix", undefined, options),
+  correlationPairs: (options?: RequestOptions) =>
+    getJson<unknown[]>("/correlation/pairs", undefined, options),
   correlationReturns: (fundA: string, fundB: string) =>
     getJson<unknown[]>("/correlation/returns", { fund_a: fundA, fund_b: fundB }),
   generateCorrelationAlerts: () => postJson<Alert[]>("/correlation/alerts"),
