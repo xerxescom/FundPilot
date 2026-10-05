@@ -312,6 +312,8 @@ export interface PortfolioOverview {
   max_weight?: Nullable<number>;
   drawdown_1m?: Nullable<number>;
   drawdown_basis?: Nullable<DrawdownBasis>;
+  /** 仅 ?include_diagnosis=true 时返回，复用同一次总览计算 */
+  diagnosis?: Nullable<PortfolioDiagnosis>;
   positions: Array<{
     position: {
       id: number;
@@ -509,7 +511,8 @@ export interface AccountSummary {
   reconciliation_difference?: Nullable<number>;
   missing_price_assets: MissingAsset[];
   notes: string[];
-  returns: AccountReturns;
+  /** include_returns=false 时不下发（页面已单独取 performance） */
+  returns?: AccountReturns;
 }
 
 export interface ReconcileRow {

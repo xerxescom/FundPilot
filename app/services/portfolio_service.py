@@ -2,9 +2,10 @@ from __future__ import annotations
 
 from datetime import date
 from decimal import Decimal
+from typing import Any, Callable
 
 import pandas as pd
-from sqlalchemy import select
+from sqlalchemy import event as sa_event, func, select
 from sqlalchemy.orm import Session
 
 from app.core.thresholds import get_thresholds
@@ -12,7 +13,6 @@ from app.db.models import AssetInfo, AssetPriceDaily, FundNav, PortfolioPosition
 from app.db.models.fund import FundInfo
 from app.schemas.portfolio import HoldingScreenshotDraft
 from app.services import asset_service
-from app.services.nav_service import latest_nav
 
 AUTO_SUMMARY_NOTE = "由交易记录自动汇总"
 OPENING_NOTE = "期初持仓"
@@ -24,6 +24,25 @@ ALL_TRADE_TYPES = BUY_TYPES | SELL_TYPES | REINVEST_TYPES | SPLIT_TYPES
 LEDGER_MANAGED_FIELDS = {"holding_amount", "holding_share", "cost_nav", "buy_date"}
 DRAWDOWN_WINDOW = 30
 MIN_DRAWDOWN_DAYS = 2
+
+# ---------------------------------------------------------------- 请求级只读缓存
+
+_READ_CACHE_KEY = "_fundpilot_read_cache"
+
+
+def _cached(db: Session, key: str, build: Callable[[], Any]) -> Any:
+    """请求级 memo：同一 Session（即同一请求）只算一次；任何写入立即失效，避免脏读。"""
+    cache = db.info.setdefault(_READ_CACHE_KEY, {})
+    if key not in cache:
+        cache[key] = build()
+    return cache[key]
+
+
+@sa_event.listens_for(Session, "after_flush")
+@sa_event.listens_for(Session, "after_commit")
+@sa_event.listens_for(Session, "after_rollback")
+def _invalidate_read_cache(session: Session, *args: Any) -> None:
+    session.info.pop(_READ_CACHE_KEY, None)
 
 
 def _quantize(value: Decimal, places: str) -> Decimal:
@@ -397,26 +416,96 @@ def delete_position(db: Session, position_id: int) -> bool:
     return True
 
 
+def _latest_nav_map(db: Session, codes: list[str]) -> dict[str, FundNav]:
+    """每只基金的最新一行净值。不过滤空值：保持"先取最新行、再判可用"的语义。"""
+    if not codes:
+        return {}
+    ranked = (
+        select(
+            FundNav.id.label("nav_id"),
+            func.row_number()
+            .over(
+                partition_by=FundNav.fund_code,
+                order_by=(FundNav.nav_date.desc(), FundNav.id.desc()),
+            )
+            .label("rank"),
+        )
+        .where(FundNav.fund_code.in_(codes))
+        .subquery()
+    )
+    rows = db.scalars(
+        select(FundNav).join(ranked, FundNav.id == ranked.c.nav_id).where(ranked.c.rank == 1)
+    )
+    return {row.fund_code: row for row in rows}
+
+
+def _latest_price_map(db: Session, codes: list[str]) -> dict[str, AssetPriceDaily]:
+    """每只股票/ETF 的最新一行行情，语义同上。"""
+    if not codes:
+        return {}
+    ranked = (
+        select(
+            AssetPriceDaily.id.label("price_id"),
+            func.row_number()
+            .over(
+                partition_by=AssetPriceDaily.asset_code,
+                order_by=(AssetPriceDaily.price_date.desc(), AssetPriceDaily.id.desc()),
+            )
+            .label("rank"),
+        )
+        .where(AssetPriceDaily.asset_code.in_(codes))
+        .subquery()
+    )
+    rows = db.scalars(
+        select(AssetPriceDaily)
+        .join(ranked, AssetPriceDaily.id == ranked.c.price_id)
+        .where(ranked.c.rank == 1)
+    )
+    return {row.asset_code: row for row in rows}
+
+
+def _asset_name_map(db: Session, codes: list[str]) -> dict[str, str]:
+    if not codes:
+        return {}
+    infos = db.scalars(select(AssetInfo).where(AssetInfo.asset_code.in_(codes)))
+    return {item.asset_code: item.asset_name for item in infos}
+
+
+def _snapshot_maps(db: Session, keys: list[tuple[str, str]]) -> dict[tuple[str, str], dict]:
+    """批量取资产快照（名称/最新价/日期/来源），逐项语义与旧的逐资产查询一致。"""
+    unique_keys = list(dict.fromkeys(keys))
+    fund_codes = [code for asset_type, code in unique_keys if asset_type == "fund"]
+    listed_codes = [code for asset_type, code in unique_keys if asset_type != "fund"]
+    nav_map = _latest_nav_map(db, fund_codes)
+    fund_names = _fund_name_map(db, fund_codes)
+    price_map = _latest_price_map(db, listed_codes)
+    asset_names = _asset_name_map(db, listed_codes)
+
+    snapshots: dict[tuple[str, str], dict] = {}
+    for asset_type, code in unique_keys:
+        if asset_type == "fund":
+            nav = nav_map.get(code)
+            usable = nav is not None and nav.unit_nav is not None
+            snapshots[(asset_type, code)] = {
+                "name": fund_names.get(code),
+                "price": Decimal(nav.unit_nav) if usable else None,
+                "price_date": nav.nav_date if usable else None,
+                "price_source": nav.source if usable else None,
+            }
+        else:
+            price = price_map.get(code)
+            usable = price is not None and price.close is not None
+            snapshots[(asset_type, code)] = {
+                "name": asset_names.get(code),
+                "price": Decimal(price.close) if usable else None,
+                "price_date": price.price_date if usable else None,
+                "price_source": price.source if usable else None,
+            }
+    return snapshots
+
+
 def _asset_snapshot(db: Session, asset_type: str, asset_code: str) -> dict:
-    if asset_type == "fund":
-        nav = latest_nav(db, asset_code)
-        fund = db.scalar(select(FundInfo).where(FundInfo.fund_code == asset_code))
-        usable = nav is not None and nav.unit_nav is not None
-        return {
-            "name": fund.fund_name if fund else None,
-            "price": Decimal(nav.unit_nav) if usable else None,
-            "price_date": nav.nav_date if usable else None,
-            "price_source": nav.source if usable else None,
-        }
-    asset = asset_service.get_asset(db, asset_code)
-    price = asset_service.latest_price(db, asset_code)
-    usable = price is not None and price.close is not None
-    return {
-        "name": asset.asset_name if asset else None,
-        "price": Decimal(price.close) if usable else None,
-        "price_date": price.price_date if usable else None,
-        "price_source": price.source if usable else None,
-    }
+    return _snapshot_maps(db, [(asset_type, asset_code)])[(asset_type, asset_code)]
 
 
 def _position_cost(position: PortfolioPosition) -> Decimal | None:
@@ -427,9 +516,12 @@ def _position_cost(position: PortfolioPosition) -> Decimal | None:
     return None
 
 
-def position_summary(db: Session, position: PortfolioPosition) -> dict:
+def position_summary(
+    db: Session, position: PortfolioPosition, *, snapshot: dict | None = None
+) -> dict:
+    """单持仓摘要；批量场景由调用方传入 `_snapshot_maps` 的结果，避免逐持仓查询。"""
     asset_type, asset_code = _identity(position)
-    snapshot = _asset_snapshot(db, asset_type, asset_code)
+    snapshot = snapshot or _asset_snapshot(db, asset_type, asset_code)
     latest = snapshot["price"]
     share = Decimal(position.holding_share) if position.holding_share is not None else None
     cost = _position_cost(position)
@@ -468,8 +560,18 @@ def position_summary(db: Session, position: PortfolioPosition) -> dict:
     }
 
 
-def portfolio_overview(db: Session) -> dict:
-    summaries = [position_summary(db, item) for item in list_positions(db)]
+def portfolio_overview(db: Session, *, include_diagnosis: bool = False) -> dict:
+    """组合总览；同一请求内重复调用命中请求级缓存，`include_diagnosis` 复用同一份结果。"""
+    overview = _cached(db, "portfolio_overview", lambda: _build_overview(db))
+    if not include_diagnosis:
+        return overview
+    return {**overview, "diagnosis": portfolio_diagnosis(db, overview=overview)}
+
+
+def _build_overview(db: Session) -> dict:
+    positions = list_positions(db)
+    snapshots = _snapshot_maps(db, [_identity(item) for item in positions])
+    summaries = [position_summary(db, item, snapshot=snapshots[_identity(item)]) for item in positions]
     missing_price_assets = [
         {
             "asset_type": summary["asset_type"],
@@ -534,7 +636,44 @@ def portfolio_overview(db: Session) -> dict:
     }
 
 
+def _price_history_map(
+    db: Session, keys: list[tuple[str, str]]
+) -> dict[tuple[str, str], list[tuple[date, Decimal]]]:
+    """批量取资产的全部有效价格历史（按日期升序），键为 (asset_type, asset_code)。"""
+    unique_keys = list(dict.fromkeys(keys))
+    fund_codes = [code for asset_type, code in unique_keys if asset_type == "fund"]
+    listed_key_by_code = {
+        code: (asset_type, code) for asset_type, code in unique_keys if asset_type != "fund"
+    }
+    listed_codes = list(listed_key_by_code)
+    history: dict[tuple[str, str], list[tuple[date, Decimal]]] = {}
+    if fund_codes:
+        rows = db.execute(
+            select(FundNav.fund_code, FundNav.nav_date, FundNav.unit_nav)
+            .where(FundNav.fund_code.in_(fund_codes), FundNav.unit_nav.is_not(None))
+            .order_by(FundNav.fund_code.asc(), FundNav.nav_date.asc())
+        ).all()
+        for code, day, value in rows:
+            history.setdefault(("fund", code), []).append((day, Decimal(value)))
+    if listed_codes:
+        rows = db.execute(
+            select(AssetPriceDaily.asset_code, AssetPriceDaily.price_date, AssetPriceDaily.close)
+            .where(
+                AssetPriceDaily.asset_code.in_(listed_codes),
+                AssetPriceDaily.close.is_not(None),
+            )
+            .order_by(AssetPriceDaily.asset_code.asc(), AssetPriceDaily.price_date.asc())
+        ).all()
+        for code, day, value in rows:
+            history.setdefault(listed_key_by_code[code], []).append((day, Decimal(value)))
+    return history
+
+
 def portfolio_drawdown_detail(db: Session) -> dict:
+    return _cached(db, "portfolio_drawdown", lambda: _build_drawdown_detail(db))
+
+
+def _build_drawdown_detail(db: Session) -> dict:
     """Current-holdings historical simulation.
 
     Values today's holdings at each past price; only dates on which every included
@@ -545,25 +684,13 @@ def portfolio_drawdown_detail(db: Session) -> dict:
         for item in list_positions(db)
         if item.holding_share is not None and Decimal(item.holding_share) > 0
     ]
+    history = _price_history_map(db, [_identity(item) for item in positions])
     series: dict[str, pd.Series] = {}
     excluded: list[str] = []
     for position in positions:
         asset_type, asset_code = _identity(position)
         share = Decimal(position.holding_share)
-        if asset_type == "fund":
-            price_rows = db.scalars(
-                select(FundNav)
-                .where(FundNav.fund_code == asset_code, FundNav.unit_nav.is_not(None))
-                .order_by(FundNav.nav_date.asc())
-            )
-            rows = [(item.nav_date, Decimal(item.unit_nav)) for item in price_rows]
-        else:
-            price_rows = db.scalars(
-                select(AssetPriceDaily)
-                .where(AssetPriceDaily.asset_code == asset_code, AssetPriceDaily.close.is_not(None))
-                .order_by(AssetPriceDaily.price_date.asc())
-            )
-            rows = [(item.price_date, Decimal(item.close)) for item in price_rows]
+        rows = history.get((asset_type, asset_code), [])
         if not rows:
             excluded.append(asset_code)
             continue
@@ -602,9 +729,9 @@ def portfolio_drawdown_1m(db: Session) -> Decimal | None:
     return portfolio_drawdown_detail(db)["drawdown_1m"]
 
 
-def portfolio_diagnosis(db: Session) -> dict:
+def portfolio_diagnosis(db: Session, *, overview: dict | None = None) -> dict:
     thresholds = get_thresholds()
-    overview = portfolio_overview(db)
+    overview = overview or portfolio_overview(db)
     positions = overview["positions"]
     risk_items = []
     max_weight = overview["max_weight"]
@@ -730,8 +857,11 @@ def _upsert_screenshot_asset_metadata(
 
 
 def _portfolio_value_by_fund(db: Session) -> dict[str, Decimal]:
+    positions = list_positions(db)
+    snapshots = _snapshot_maps(db, [_identity(item) for item in positions])
     values: dict[str, Decimal] = {}
-    for summary in [position_summary(db, item) for item in list_positions(db)]:
+    for item in positions:
+        summary = position_summary(db, item, snapshot=snapshots[_identity(item)])
         if summary["asset_type"] != "fund" or summary["current_value"] is None:
             continue
         code = summary["asset_code"]

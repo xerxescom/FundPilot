@@ -115,12 +115,20 @@ def list_positions(db: Session = Depends(get_db)):
 
 @router.get("/summary", response_model=list[PortfolioSummary])
 def list_position_summaries(db: Session = Depends(get_db)):
-    return [portfolio_service.position_summary(db, item) for item in portfolio_service.list_positions(db)]
+    positions = portfolio_service.list_positions(db)
+    snapshots = portfolio_service._snapshot_maps(
+        db, [portfolio_service._identity(item) for item in positions]
+    )
+    return [
+        portfolio_service.position_summary(db, item, snapshot=snapshots[portfolio_service._identity(item)])
+        for item in positions
+    ]
 
 
 @router.get("/overview", response_model=PortfolioOverview)
-def portfolio_overview(db: Session = Depends(get_db)):
-    return portfolio_service.portfolio_overview(db)
+def portfolio_overview(db: Session = Depends(get_db), include_diagnosis: bool = False):
+    """`include_diagnosis=true` 时在同一份总览上附带组合诊断，前端一次请求拿全。"""
+    return portfolio_service.portfolio_overview(db, include_diagnosis=include_diagnosis)
 
 
 @router.get("/diagnosis")
@@ -273,8 +281,9 @@ def delete_cash_event(event_id: int, db: Session = Depends(get_db)):
 
 
 @router.get("/account/summary")
-def account_summary(db: Session = Depends(get_db)):
-    return account_service.account_summary(db)
+def account_summary(db: Session = Depends(get_db), include_returns: bool = True):
+    """`include_returns=false` 跳过 TWR/XIRR（其代价是一次完整曲线回放）。"""
+    return account_service.account_summary(db, include_returns=include_returns)
 
 
 @router.get("/account/performance")

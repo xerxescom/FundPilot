@@ -143,6 +143,8 @@ class PortfolioOverview(BaseModel):
     drawdown_1m: Decimal | None = None
     drawdown_basis: DrawdownBasis | None = None
     positions: list[PortfolioSummary]
+    # 仅 ?include_diagnosis=true 时返回，复用同一次总览计算
+    diagnosis: dict | None = None
 
 
 class CashEventCreateIn(BaseModel):

@@ -11,7 +11,7 @@ from collections import defaultdict
 from datetime import date, timedelta
 from decimal import Decimal
 
-from sqlalchemy import func, select
+from sqlalchemy import case, func, select
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
@@ -145,12 +145,63 @@ def _all_cash_events(db: Session, as_of: date | None = None) -> list[PortfolioCa
     return list(db.scalars(stmt))
 
 
+def _as_decimal(value) -> Decimal:
+    """聚合结果可能是 Decimal/float/None，统一走 str 转换避免二进制浮点展开。"""
+    if value is None:
+        return Decimal("0")
+    if isinstance(value, Decimal):
+        return value
+    return Decimal(str(value))
+
+
 def cash_balance(db: Session, as_of: date | None = None) -> Decimal:
-    events = _all_cash_events(db, as_of)
-    total = sum((Decimal(item.amount) for item in events), Decimal("0"))
-    for transaction in _all_transactions(db, as_of):
-        total += _trade_cash_delta(transaction)
+    """现金余额 = Σ现金事件 + Σ交易现金流；两条聚合 SQL，不再整体加载流水。"""
+    event_stmt = select(func.coalesce(func.sum(PortfolioCashEvent.amount), 0))
+    if as_of:
+        event_stmt = event_stmt.where(PortfolioCashEvent.event_date <= as_of)
+    total = _as_decimal(db.scalar(event_stmt))
+
+    trade_stmt = select(
+        func.coalesce(
+            func.sum(
+                case(
+                    (
+                        PortfolioTransaction.trade_type.in_(tuple(_CASH_OUT_TYPES)),
+                        -(PortfolioTransaction.amount + func.coalesce(PortfolioTransaction.fee, 0)),
+                    ),
+                    (
+                        PortfolioTransaction.trade_type.in_(tuple(portfolio_service.SELL_TYPES)),
+                        PortfolioTransaction.amount - func.coalesce(PortfolioTransaction.fee, 0),
+                    ),
+                    else_=0,
+                )
+            ),
+            0,
+        )
+    )
+    if as_of:
+        trade_stmt = trade_stmt.where(PortfolioTransaction.trade_date <= as_of)
+    total += _as_decimal(db.scalar(trade_stmt))
     return portfolio_service._quantize(total, "0.0001")
+
+
+def _assets_with_transactions(db: Session) -> set[tuple[str, str]]:
+    """存在交易流水的资产集合（一条 DISTINCT 查询，替代逐持仓存在性检查）。"""
+    rows = db.execute(
+        select(
+            PortfolioTransaction.asset_type,
+            PortfolioTransaction.asset_code,
+            PortfolioTransaction.fund_code,
+        ).distinct()
+    ).all()
+    assets: set[tuple[str, str]] = set()
+    for asset_type, asset_code, fund_code in rows:
+        code = asset_code or fund_code
+        if not code:
+            continue
+        normalized_type = asset_type or "fund"
+        assets.add((normalized_type, asset_service.normalize_asset_code(code, normalized_type)))
+    return assets
 
 
 def _materialized_opening_cost(db: Session, as_of: date | None = None) -> Decimal:
@@ -165,14 +216,9 @@ def _materialized_opening_cost(db: Session, as_of: date | None = None) -> Decima
 def _pending_opening_cost(db: Session, as_of: date | None = None) -> Decimal:
     """尚未物化为期初事件的手工/截图持仓成本（只读推导，不写库）。"""
     total = Decimal("0")
+    assets_with_transactions = _assets_with_transactions(db)
     for position in portfolio_service.list_positions(db):
-        asset_type, asset_code = portfolio_service._identity(position)
-        has_transactions = db.scalar(
-            select(PortfolioTransaction.id)
-            .where(*portfolio_service._transaction_criteria(asset_type, asset_code))
-            .limit(1)
-        )
-        if has_transactions:
+        if portfolio_service._identity(position) in assets_with_transactions:
             continue
         values = portfolio_service.opening_values(position)
         if values is None:
@@ -190,8 +236,12 @@ def _cash_event_totals(db: Session) -> dict[str, Decimal]:
     return totals
 
 
-def account_summary(db: Session) -> dict:
-    """当前账户口径汇总（历史曲线见 account_performance）。"""
+def account_summary(db: Session, *, include_returns: bool = True) -> dict:
+    """当前账户口径汇总（历史曲线见 account_performance）。
+
+    `include_returns=False` 时不附带 TWR/XIRR（其代价是一次完整曲线回放）；
+    已经单独调用 `/account/performance` 的页面应传 False，避免重复回放。
+    """
     overview = portfolio_service.portfolio_overview(db)
     cash = cash_balance(db)
     totals = _cash_event_totals(db)
@@ -275,7 +325,7 @@ def account_summary(db: Session) -> dict:
         "reconciliation_difference": reconciliation,
         "missing_price_assets": overview["missing_price_assets"],
         "notes": notes,
-        "returns": account_returns(db, include_index=False),
+        **({"returns": account_returns(db, include_index=False)} if include_returns else {}),
     }
 
 
@@ -448,6 +498,42 @@ def _price_series(db: Session, asset_type: str, asset_code: str, until: date) ->
     return [(item.price_date, Decimal(item.close)) for item in rows]
 
 
+def _price_series_map(
+    db: Session, keys: list[tuple[str, str]], until: date
+) -> dict[tuple[str, str], list[tuple[date, Decimal]]]:
+    """批量取资产价格历史（升序）；未命中行情的资产不出现在结果里，语义同单资产查询。"""
+    fund_codes = [code for asset_type, code in keys if asset_type == "fund"]
+    listed_key_by_code = {
+        code: (asset_type, code) for asset_type, code in keys if asset_type != "fund"
+    }
+    series: dict[tuple[str, str], list[tuple[date, Decimal]]] = {}
+    if fund_codes:
+        rows = db.execute(
+            select(FundNav.fund_code, FundNav.nav_date, FundNav.unit_nav)
+            .where(
+                FundNav.fund_code.in_(fund_codes),
+                FundNav.unit_nav.is_not(None),
+                FundNav.nav_date <= until,
+            )
+            .order_by(FundNav.fund_code.asc(), FundNav.nav_date.asc())
+        ).all()
+        for code, day, value in rows:
+            series.setdefault(("fund", code), []).append((day, Decimal(value)))
+    if listed_key_by_code:
+        rows = db.execute(
+            select(AssetPriceDaily.asset_code, AssetPriceDaily.price_date, AssetPriceDaily.close)
+            .where(
+                AssetPriceDaily.asset_code.in_(list(listed_key_by_code)),
+                AssetPriceDaily.close.is_not(None),
+                AssetPriceDaily.price_date <= until,
+            )
+            .order_by(AssetPriceDaily.asset_code.asc(), AssetPriceDaily.price_date.asc())
+        ).all()
+        for code, day, value in rows:
+            series.setdefault(listed_key_by_code[code], []).append((day, Decimal(value)))
+    return series
+
+
 def _first_event_date(db: Session) -> date | None:
     candidates: list[date] = []
     first_tx = db.scalar(select(func.min(PortfolioTransaction.trade_date)))
@@ -456,9 +542,10 @@ def _first_event_date(db: Session) -> date | None:
     first_cash = db.scalar(select(func.min(PortfolioCashEvent.event_date)))
     if first_cash:
         candidates.append(first_cash)
+    assets_with_transactions = _assets_with_transactions(db)
     for position in portfolio_service.list_positions(db):
         values = portfolio_service.opening_values(position)
-        if values and not _position_has_transactions(db, position):
+        if values and portfolio_service._identity(position) not in assets_with_transactions:
             candidates.append(values["trade_date"])
     return min(candidates) if candidates else None
 
@@ -547,10 +634,13 @@ def account_performance(
     latest_price: dict[tuple[str, str], Decimal | None] = {}
     missing_price_assets: list[str] = []
 
+    # 价格序列一次性批量加载（原先每资产一条查询）
+    price_history: dict[tuple[str, str], list[tuple[date, Decimal]]] = {}
+
     def ensure_asset(key: tuple[str, str]) -> None:
         if key in price_series:
             return
-        series = _price_series(db, key[0], key[1], end)
+        series = price_history.get(key, [])
         price_series[key] = series
         price_pointer[key] = -1
         latest_price[key] = None
@@ -577,9 +667,16 @@ def account_performance(
         _asset_key(transaction.asset_type or "fund", transaction.asset_code or transaction.fund_code)
         for transaction in transactions
     }
-    for position in portfolio_service.list_positions(db):
-        if not _position_has_transactions(db, position) and portfolio_service.opening_values(position):
-            relevant_keys.add(portfolio_service._identity(position))
+    assets_with_transactions = _assets_with_transactions(db)
+    positions_without_transactions = [
+        position
+        for position in portfolio_service.list_positions(db)
+        if portfolio_service._identity(position) not in assets_with_transactions
+        and portfolio_service.opening_values(position)
+    ]
+    for position in positions_without_transactions:
+        relevant_keys.add(portfolio_service._identity(position))
+    price_history.update(_price_series_map(db, sorted(relevant_keys), end))
     for key in sorted(relevant_keys):
         ensure_asset(key)
 
@@ -620,9 +717,7 @@ def account_performance(
     # 尚未物化的手工/截图持仓：<= start 的折进初值（start 可能恰好等于它的日期），
     # > start 的作为有日期的期初事件参与回放。此前用 >= start 跳过会让这类持仓整体缺席，曲线记 0。
     pending_events: list[dict] = []
-    for position in portfolio_service.list_positions(db):
-        if _position_has_transactions(db, position):
-            continue
+    for position in positions_without_transactions:
         values = portfolio_service.opening_values(position)
         if values is None:
             continue

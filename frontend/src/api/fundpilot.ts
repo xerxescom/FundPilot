@@ -73,7 +73,10 @@ export const api = {
   alerts: () => getJson<Alert[]>("/alerts/unread"),
   generateAlerts: () => postJson<Alert[]>("/alerts/generate"),
   updateAlert: (id: number, status: string) => patchJson<Alert>(`/alerts/${id}`, { status }),
-  portfolioOverview: () => getJson<PortfolioOverview>("/portfolio/overview"),
+  updateAlertsBatch: (ids: number[], status: string) =>
+    patchJson<{ updated: number }>("/alerts/batch-status", { ids, status }),
+  portfolioOverview: (includeDiagnosis = true, options?: RequestOptions) =>
+    getJson<PortfolioOverview>("/portfolio/overview", { include_diagnosis: includeDiagnosis }, options),
   recognizeHoldingScreenshot: async (file: File) => {
     const data = new FormData();
     data.append("file", file);
@@ -107,7 +110,8 @@ export const api = {
   cashEvents: (limit = 500) => getJson<CashEvent[]>("/portfolio/cash-events", { limit }),
   addCashEvent: (data: Record<string, unknown>) => postJson<CashEvent>("/portfolio/cash-events", data),
   deleteCashEvent: (id: number) => deleteJson(`/portfolio/cash-events/${id}`),
-  accountSummary: () => getJson<AccountSummary>("/portfolio/account/summary"),
+  accountSummary: (includeReturns = true, options?: RequestOptions) =>
+    getJson<AccountSummary>("/portfolio/account/summary", { include_returns: includeReturns }, options),
   accountPerformance: () => getJson<AccountPerformance>("/portfolio/account/performance"),
   portfolioTransactions: () => getJson<unknown[]>("/portfolio/transactions"),
   addTransaction: (data: Record<string, unknown>) => postJson<unknown>("/portfolio/transactions", data),

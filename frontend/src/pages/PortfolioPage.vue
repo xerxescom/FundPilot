@@ -360,6 +360,7 @@ import { ElMessage, ElMessageBox, type UploadFile } from "element-plus";
 import type { EChartsOption } from "echarts";
 import { computed, onMounted, reactive, ref } from "vue";
 
+import { errorMessage } from "../api/client";
 import { api } from "../api/fundpilot";
 import { dateText, money, num, pct } from "../api/format";
 import type {
@@ -378,6 +379,7 @@ import type {
   WatchlistItem,
 } from "../api/types";
 import ChartBox from "../components/ChartBox.vue";
+import ErrorState from "../components/ErrorState.vue";
 import MetricCard from "../components/MetricCard.vue";
 
 const ASSET_LABEL: Record<string, string> = { fund: "基金", stock: "股票", etf: "ETF" };
@@ -412,8 +414,10 @@ const SOURCE_KIND_LABEL: Record<string, string> = {
   unknown: "未识别",
 };
 const loading = ref(false);
+const loadError = ref<string | null>(null);
 const overview = ref<PortfolioOverview | null>(null);
-const diagnosis = ref<PortfolioDiagnosis | null>(null);
+// 组合诊断随 overview 响应返回（?include_diagnosis=true），避免重复计算
+const diagnosis = computed<PortfolioDiagnosis | null>(() => (overview.value?.diagnosis as PortfolioDiagnosis) ?? null);
 const simulation = ref<PortfolioBuySimulation | null>(null);
 const transactions = ref<Array<Record<string, unknown>>>([]);
 const watchlist = ref<WatchlistItem[]>([]);
@@ -661,21 +665,29 @@ async function removeCashEvent(id: number) {
 }
 
 async function loadLedgerExtras() {
+  // 组合页会单独取 performance（含 TWR/XIRR），summary 不再重复回放账户曲线
   [cashRows.value, importBatches.value, account.value, performance.value] = await Promise.all([
     api.cashEvents(),
     api.portfolioImports(20),
-    api.accountSummary(),
+    api.accountSummary(false),
     api.accountPerformance(),
   ]);
 }
 
 async function load() {
   loading.value = true;
+  loadError.value = null;
   try {
-    [overview.value, transactions.value, diagnosis.value, watchlist.value, assets.value] = await Promise.all([
-      api.portfolioOverview(), api.portfolioTransactions() as Promise<Array<Record<string, unknown>>>, api.portfolioDiagnosis() as Promise<PortfolioDiagnosis>, api.watchlist(), api.assets(),
+    // 诊断随 overview 一次返回，不再单独请求（后端复用同一次总览计算）
+    [overview.value, transactions.value, watchlist.value, assets.value] = await Promise.all([
+      api.portfolioOverview(true, { skipErrorToast: true }),
+      api.portfolioTransactions() as Promise<Array<Record<string, unknown>>>,
+      api.watchlist(),
+      api.assets(),
     ]);
     await loadLedgerExtras();
+  } catch (error) {
+    loadError.value = errorMessage(error);
   } finally { loading.value = false; }
 }
 async function addTransaction() {
