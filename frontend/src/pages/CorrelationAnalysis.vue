@@ -7,7 +7,9 @@
         <el-button type="primary" @click="loadPair">查看相关走势</el-button>
         <el-button @click="generateAlerts">生成高相关预警</el-button>
       </div>
-      <el-table :data="pairs" border stripe>
+      <ErrorState v-if="loadError" title="相关性数据加载失败" :message="loadError" :loading="loading" @retry="load" />
+      <EmptyState v-else-if="!pairs.length" description="自选池不足两只基金，暂无法计算相关性" />
+      <el-table v-else :data="pairs" border stripe>
         <el-table-column label="基金 A" min-width="180">
           <template #default="{ row }">
             <span>{{ row.fund_a_name || row.fund_a }}</span>
@@ -39,12 +41,17 @@ import { ElMessage } from "element-plus";
 import type { EChartsOption } from "echarts";
 import { computed, onMounted, ref } from "vue";
 
+import { errorMessage } from "../api/client";
 import { api } from "../api/fundpilot";
 import type { WatchlistItem } from "../api/types";
 import AutoTable from "../components/AutoTable.vue";
+import EmptyState from "../components/EmptyState.vue";
+import ErrorState from "../components/ErrorState.vue";
 import ChartBox from "../components/ChartBox.vue";
 import FundSelector from "../components/FundSelector.vue";
 
+const loading = ref(false);
+const loadError = ref<string | null>(null);
 const watchlist = ref<WatchlistItem[]>([]);
 const pairs = ref<unknown[]>([]);
 const matrix = ref<Record<string, Record<string, number>>>({});
@@ -93,11 +100,24 @@ async function generateAlerts() {
   ElMessage.success(`已生成或更新 ${alerts.length} 条相关性预警`);
 }
 
-onMounted(async () => {
+async function load() {
+  loading.value = true;
+  loadError.value = null;
+  try {
+    await loadOnce();
+  } catch (error) {
+    pairs.value = [];
+    loadError.value = errorMessage(error);
+  } finally {
+    loading.value = false;
+  }
+}
+
+async function loadOnce() {
   const [watchlistData, pairsData, matrixResp] = await Promise.all([
-    api.watchlist(),
-    api.correlationPairs(),
-    api.correlationMatrix(),
+    api.watchlist({ skipErrorToast: true }),
+    api.correlationPairs({ skipErrorToast: true }),
+    api.correlationMatrix({ skipErrorToast: true }),
   ]);
   watchlist.value = watchlistData;
   pairs.value = pairsData as unknown[];
@@ -112,7 +132,9 @@ onMounted(async () => {
   fundA.value = watchlist.value[0]?.fund_code;
   fundB.value = watchlist.value[1]?.fund_code;
   await loadPair();
-});
+}
+
+onMounted(load);
 </script>
 
 <style scoped>

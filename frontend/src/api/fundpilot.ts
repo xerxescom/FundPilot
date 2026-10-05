@@ -1,4 +1,4 @@
-import { apiClient, deleteJson, getJson, patchJson, postJson, putJson, type RequestOptions } from "./client";
+import { apiClient, deleteJson, getJson, patchJson, postJson, type RequestOptions } from "./client";
 import type {
   AccountPerformance,
   AnalysisStatus,
@@ -39,8 +39,7 @@ export const api = {
   assets: (assetType?: string) => getJson<Asset[]>("/assets", assetType ? { asset_type: assetType } : undefined),
   syncAsset: (code: string, assetType: "stock" | "etf") =>
     postJson<{ asset: Asset; synced_rows: number }>(`/assets/${code}/sync`, { asset_type: assetType }),
-  dashboard: () => getJson<unknown>("/dashboard/overview"),
-  dashboardToday: () => getJson<unknown>("/dashboard/today"),
+  dashboardToday: (options?: RequestOptions) => getJson<unknown>("/dashboard/today", undefined, options),
   watchlist: (options?: RequestOptions) => getJson<WatchlistItem[]>("/watchlist", undefined, options),
   addWatchlist: (data: Record<string, unknown>) => postJson<WatchlistItem>("/watchlist", data),
   removeWatchlist: (code: string) => deleteJson(`/watchlist/${code}`),
@@ -61,9 +60,7 @@ export const api = {
     getJson<Indicator>(`/funds/${code}/indicators`, undefined, options),
   calcScore: (code: string) => postJson<Score>(`/funds/${code}/calc-score`),
   score: (code: string, options?: RequestOptions) => getJson<Score>(`/funds/${code}/score`, undefined, options),
-  topScores: (limit = 100) => getJson<Score[]>("/recommendations/top", { limit }),
   scoreStrategies: (options?: RequestOptions) => getJson<ScoreStrategy[]>("/scores/strategies", undefined, options),
-  scoreSummary: () => getJson<ScoreSignalSummary>("/scores/summary"),
   strategyTopScores: (strategy = "default", limit = 100, options?: RequestOptions) =>
     getJson<Score[]>("/scores/top", { strategy, limit }, options),
   scoreTrend: (code: string, options?: RequestOptions) =>
@@ -73,8 +70,6 @@ export const api = {
     getJson<ReconcileResult>(`/data/reconcile/${code}`, undefined, options),
   market: (options?: RequestOptions) => getJson<MarketContext[]>("/market/context", undefined, options),
   syncMarket: () => postJson<unknown>("/market/sync"),
-  alerts: () => getJson<Alert[]>("/alerts/unread"),
-  generateAlerts: () => postJson<Alert[]>("/alerts/generate"),
   updateAlert: (id: number, status: string) => patchJson<Alert>(`/alerts/${id}`, { status }),
   updateAlertsBatch: (ids: number[], status: string) =>
     patchJson<{ updated: number }>("/alerts/batch-status", { ids, status }),
@@ -109,7 +104,6 @@ export const api = {
   rollbackPortfolioImport: (batchId: number, reason?: string) =>
     postJson<ImportRollbackResult>(`/portfolio/imports/${batchId}/rollback`, { reason }),
   portfolioImports: (limit = 20) => getJson<ImportBatch[]>("/portfolio/imports", { limit }),
-  portfolioImportDetail: (id: number) => getJson<ImportBatch>(`/portfolio/imports/${id}`),
   cashEvents: (limit = 500) => getJson<CashEvent[]>("/portfolio/cash-events", { limit }),
   addCashEvent: (data: Record<string, unknown>) => postJson<CashEvent>("/portfolio/cash-events", data),
   deleteCashEvent: (id: number) => deleteJson(`/portfolio/cash-events/${id}`),
@@ -119,8 +113,6 @@ export const api = {
   portfolioTransactions: () => getJson<unknown[]>("/portfolio/transactions"),
   addTransaction: (data: Record<string, unknown>) => postJson<unknown>("/portfolio/transactions", data),
   deleteTransaction: (id: number) => deleteJson(`/portfolio/transactions/${id}`),
-  addPosition: (data: Record<string, unknown>) => postJson<unknown>("/portfolio", data),
-  updatePosition: (id: number, data: Record<string, unknown>) => putJson<unknown>(`/portfolio/${id}`, data),
   deletePosition: (id: number) => deleteJson(`/portfolio/${id}`),
   compareFunds: (codes: string[], options?: RequestOptions) =>
     getJson<unknown>("/funds/compare", { codes: codes.join(",") }, options),
@@ -137,8 +129,9 @@ export const api = {
   generateFundReport: (code: string) => postJson<Report>(`/reports/fund/${code}`),
   latestFundReport: (code: string, options?: RequestOptions) =>
     getJson<Report | null>(`/reports/fund/${code}`, undefined, options),
-  latestReport: () => getJson<Report>("/reports/latest"),
-  reportHistory: (limit = 50) => getJson<Report[]>("/reports/history", { limit }),
+  latestReport: (options?: RequestOptions) => getJson<Report>("/reports/latest", undefined, options),
+  reportHistory: (limit = 50, options?: RequestOptions) =>
+    getJson<Report[]>("/reports/history", { limit }, options),
   ollamaStatus: () => getJson<unknown>("/reports/ollama/status"),
   createDailyBatch: () => postJson<DailyBatchResult>("/tasks/batches/daily"),
   taskBatches: (limit = 20) => getJson<TaskBatchInfo[]>("/tasks/batches", { limit }),

@@ -1,5 +1,12 @@
 <template>
-  <PageSkeleton v-if="loading && !data" />
+  <PageSkeleton v-if="loading && !data && !loadError" />
+  <ErrorState
+    v-else-if="loadError"
+    title="驾驶舱加载失败"
+    :message="loadError"
+    :loading="loading"
+    @retry="load"
+  />
   <div v-else v-loading="loading" element-loading-text="正在刷新今日驾驶舱...">
     <div class="metric-grid">
       <MetricCard label="自选基金" :value="data?.watchlist_count ?? 0" accent="blue" />
@@ -161,6 +168,7 @@ import { ElMessage } from "element-plus";
 import { computed, onMounted, onUnmounted, ref, watch } from "vue";
 import { useRouter } from "vue-router";
 
+import { errorMessage } from "../api/client";
 import { api } from "../api/fundpilot";
 import { dateText, pct } from "../api/format";
 import type {
@@ -174,6 +182,7 @@ import type {
   TaskBatchInfo,
 } from "../api/types";
 import AlertGroup from "../components/AlertGroup.vue";
+import ErrorState from "../components/ErrorState.vue";
 import MetricCard from "../components/MetricCard.vue";
 import PageSkeleton from "../components/PageSkeleton.vue";
 import ReportCard from "../components/ReportCard.vue";
@@ -199,6 +208,7 @@ const GROUP_LABEL: Record<string, string> = {
 
 const router = useRouter();
 const loading = ref(false);
+const loadError = ref<string | null>(null);
 const data = ref<DashboardToday | null>(null);
 const health = computed(() => data.value?.data_health);
 const todos = computed(() => data.value?.todos || []);
@@ -275,8 +285,11 @@ async function batchUpdate(ids: number[], status: string) {
 
 async function load() {
   loading.value = true;
+  loadError.value = null;
   try {
-    data.value = (await api.dashboardToday()) as DashboardToday;
+    data.value = (await api.dashboardToday({ skipErrorToast: true })) as DashboardToday;
+  } catch (error) {
+    loadError.value = errorMessage(error);
   } finally {
     loading.value = false;
   }

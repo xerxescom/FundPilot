@@ -139,8 +139,31 @@
 
     <div class="section panel">
       <h2 class="section-title">最近任务日志</h2>
-      <el-skeleton v-if="loading" :rows="6" animated />
-      <AutoTable v-else :rows="logs" />
+      <ErrorState v-if="loadError" title="任务数据加载失败" :message="loadError" :loading="loading" @retry="load" />
+      <el-skeleton v-else-if="loading" :rows="6" animated />
+      <EmptyState v-else-if="!logs.length" description="暂无任务日志" />
+      <el-table v-else :data="logs" border stripe>
+        <el-table-column label="任务" min-width="180">
+          <template #default="{ row }">{{ TASK_LABEL[row.task_name as string] || row.task_name }}</template>
+        </el-table-column>
+        <el-table-column label="状态" width="110">
+          <template #default="{ row }">
+            <el-tag :type="logTagType(row.status as string)" effect="plain">{{ STATUS_LABEL[row.status as string] || row.status }}</el-tag>
+          </template>
+        </el-table-column>
+        <el-table-column label="成功/失败" width="110">
+          <template #default="{ row }">{{ row.success_count ?? "-" }} / {{ row.failure_count ?? "-" }}</template>
+        </el-table-column>
+        <el-table-column label="结果" min-width="260">
+          <template #default="{ row }">{{ logMessageText(row.message) }}</template>
+        </el-table-column>
+        <el-table-column label="耗时" width="100">
+          <template #default="{ row }">{{ row.duration_ms ? `${row.duration_ms} ms` : "-" }}</template>
+        </el-table-column>
+        <el-table-column label="时间" width="170">
+          <template #default="{ row }">{{ String(row.created_at || "").slice(0, 19).replace("T", " ") || "-" }}</template>
+        </el-table-column>
+      </el-table>
     </div>
   </div>
 </template>
@@ -149,12 +172,44 @@
 import { ElMessage } from "element-plus";
 import { computed, onMounted, onUnmounted, ref } from "vue";
 
+import { errorMessage } from "../api/client";
 import { api } from "../api/fundpilot";
 import type { BatchDetail, BatchItem, DataHealth, TaskBatchInfo } from "../api/types";
-import AutoTable from "../components/AutoTable.vue";
+import EmptyState from "../components/EmptyState.vue";
+import ErrorState from "../components/ErrorState.vue";
 import MetricCard from "../components/MetricCard.vue";
 import PageSkeleton from "../components/PageSkeleton.vue";
 import TaskResultTable from "../components/TaskResultTable.vue";
+
+const TASK_LABEL: Record<string, string> = {
+  sync_watchlist_nav: "同步自选净值",
+  update_fund_nav: "更新基金净值",
+  manual_sync_watchlist_nav: "手动同步净值",
+  queued_sync_watchlist_nav: "排队同步净值",
+  calc_indicators: "计算指标",
+  calc_scores: "计算评分",
+  generate_alerts: "生成预警",
+  sync_market_context: "同步市场数据",
+  generate_daily_report: "生成每日简报",
+};
+
+function logTagType(status: string) {
+  if (status === "success") return "success";
+  if (status === "partial_success") return "warning";
+  return "danger";
+}
+
+/** 任务结果可能是结构化 JSON，列表里只展示一行摘要。 */
+function logMessageText(message: unknown): string {
+  if (message === null || message === undefined) return "-";
+  if (typeof message === "string") return message.length > 160 ? `${message.slice(0, 160)}…` : message;
+  try {
+    const text = JSON.stringify(message);
+    return text.length > 160 ? `${text.slice(0, 160)}…` : text;
+  } catch {
+    return String(message);
+  }
+}
 
 interface AvailableTask {
   task_name: string;
@@ -198,6 +253,7 @@ const selectedTask = ref("");
 const logs = ref<Array<Record<string, unknown>>>([]);
 const result = ref<unknown>();
 const loading = ref(false);
+const loadError = ref<string | null>(null);
 const hasLoadedOnce = ref(false);
 const runningTask = ref("");
 const enqueueingTask = ref("");
@@ -210,16 +266,20 @@ const loadingText = computed(() => {
 
 async function load() {
   loading.value = true;
+  loadError.value = null;
   try {
-    const [healthData, taskData, logData] = await Promise.all([api.dataHealth(), api.availableTasks(), api.taskLogs()]);
+    const [healthData, taskData, logData] = await Promise.all([
+      api.dataHealth({ skipErrorToast: true }),
+      api.availableTasks(),
+      api.taskLogs(),
+    ]);
     health.value = healthData;
     tasks.value = taskData as AvailableTask[];
-    logs.value = (logData as Array<Record<string, unknown>>).map((item) => ({
-      ...item,
-      status: STATUS_LABEL[String(item.status)] || item.status,
-    }));
+    logs.value = logData as Array<Record<string, unknown>>;
     selectedTask.value ||= tasks.value[0]?.task_name || "";
     hasLoadedOnce.value = true;
+  } catch (error) {
+    loadError.value = errorMessage(error);
   } finally {
     loading.value = false;
   }

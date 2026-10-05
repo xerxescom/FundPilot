@@ -1,6 +1,13 @@
 <template>
   <el-table :data="rows" border stripe>
-    <el-table-column v-for="column in columns" :key="column" :prop="column" :label="column" min-width="140" />
+    <el-table-column
+      v-for="column in columns"
+      :key="column"
+      :prop="column"
+      :label="column"
+      :min-width="column === '详情' ? 260 : 140"
+      show-overflow-tooltip
+    />
   </el-table>
 </template>
 
@@ -12,9 +19,17 @@ const props = defineProps<{ result: unknown }>();
 function detailText(value: unknown): string {
   if (value === null || value === undefined || value === "") return "无";
   if (Array.isArray(value)) return value.length ? value.map((item) => detailText(item)).join("；") : "无";
-  if (typeof value === "object") return JSON.stringify(value, null, 2);
+  if (typeof value === "object") {
+    // 表内展示用一行 key: value，避免原始 JSON 撑爆单元格
+    const parts = Object.entries(value as Record<string, unknown>)
+      .slice(0, 10)
+      .map(([key, item]) => `${key}: ${detailText(item)}`);
+    return parts.join("；") || "无";
+  }
   return String(value);
 }
+
+const COLUMN_ORDER = ["序号", "步骤", "对象", "状态", "结果", "详情"];
 
 function statusText(value: unknown): string {
   if (value && typeof value === "object" && "status" in value) {
@@ -72,5 +87,9 @@ const rows = computed(() => {
   return [{ 结果: detailText(props.result) }];
 });
 
-const columns = computed(() => Object.keys(rows.value[0] || {}));
+/** 显式列顺序：首行缺字段时列不会跑偏（Object.keys(rows[0]) 的旧行为）。 */
+const columns = computed(() => {
+  const present = new Set(rows.value.flatMap((row) => Object.keys(row)));
+  return COLUMN_ORDER.filter((name) => present.has(name));
+});
 </script>
