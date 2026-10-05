@@ -25,6 +25,9 @@ FundPilot 维护两套互不影响的配置：
 | `backend` | 根目录 `Dockerfile` | `8000` | `8000`（仅 127.0.0.1） | FastAPI 后端；`AUTO_CREATE_TABLES=false`，迁移由 `migrate` 负责；健康检查走 `/readyz`（数据库连通 + 迁移到 head） |
 | `worker` | 根目录 `Dockerfile` | `9101`（指标，可选） | — | 批次 worker（`python -m app.worker`），`restart: unless-stopped`；探针 `--healthcheck` 只查数据库连通 |
 | `frontend` | `frontend/Dockerfile` | `80` | `5173`（仅 127.0.0.1） | nginx 托管前端构建产物，反代 `/api`、`/health`、`/livez`、`/readyz` |
+| `backup` | `postgres:16` | — | — | 可选定时备份（`profiles: ["backup"]`，默认不启动）：循环 `pg_dump -Fc` 到 `./backups`，按 `BACKUP_KEEP` 保留，间隔 `BACKUP_INTERVAL_SECONDS` |
+
+所有服务统一 `json-file` 日志轮转（`max-size: 10m` / `max-file: 3`），避免长期运行吃满磁盘。
 
 依赖顺序：`postgres`（healthy）→ `migrate`（completed）→ `backend` / `worker` → `frontend`（backend healthy）。所有对外端口默认只绑定回环地址。
 
@@ -97,6 +100,23 @@ schtasks /Create /SC DAILY /TN FundPilotBackup /ST 03:15 ^
 ```
 
 `--keep` 决定保留份数，也就是最坏情况下的数据丢失窗口；定期用 `restore_database.py` 做恢复演练。
+
+也可以直接用 compose 的备份 sidecar（不必依赖宿主 cron）：
+
+```bash
+docker compose --env-file .env.docker --profile backup up -d backup   # 启动定时备份
+docker compose --env-file .env.docker logs --tail 20 backup           # 查看备份日志
+```
+
+恢复演练（CI 的 postgres job 每轮都会跑一遍：建演练库 → 迁移 → 造数 → 备份 → 恢复 → 对账）：
+
+```bash
+docker exec fundpilot_postgres psql -U postgres -c "CREATE DATABASE fundpilot_drill"
+DATABASE_URL=postgresql+psycopg2://postgres:postgres@localhost:5432/fundpilot_drill alembic upgrade head
+DATABASE_URL=...fundpilot_drill python scripts/seed_backup_drill.py
+DATABASE_URL=...fundpilot_drill python scripts/backup_database.py --local --out-dir backups --keep 3
+DATABASE_URL=...fundpilot_drill python scripts/restore_database.py backups/<dump> --local
+```
 
 ## 验证清单
 

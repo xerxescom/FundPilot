@@ -1,6 +1,10 @@
 import axios from "axios";
 import { ElMessage } from "element-plus";
 
+import { errorMessage } from "./errors";
+
+export { errorMessage, isNotFound } from "./errors";
+
 export interface RequestOptions {
   /** 由页面自行展示错误态时置 true，避免全局 toast 与内联错误重复提示 */
   skipErrorToast?: boolean;
@@ -26,20 +30,6 @@ apiClient.interceptors.response.use(
     return Promise.reject(error);
   },
 );
-
-export function errorMessage(error: unknown): string {
-  if (axios.isAxiosError(error)) {
-    const detail = error.response?.data?.detail;
-    if (Array.isArray(detail)) return detail.map((item) => item.msg).join("；");
-    if (typeof detail === "string" && detail) return detail;
-    return error.message || "请求失败";
-  }
-  return error instanceof Error ? error.message : "请求失败";
-}
-
-export function isNotFound(error: unknown): boolean {
-  return axios.isAxiosError(error) && error.response?.status === 404;
-}
 
 export async function getJson<T>(
   url: string,

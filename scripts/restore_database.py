@@ -2,15 +2,19 @@
 
 默认恢复到独立库（<库名>_restore_test），绝不覆盖 DATABASE_URL 指向的库；
 只有同时给出 --target-live 和 --yes 才允许覆盖当前库（危险操作，谨慎使用）。
+默认经 Docker 容器执行 psql/pg_restore；本机装有客户端时可用 --local（CI 演练走这条路）。
 
 Run:
     python scripts/restore_database.py backups/fund_watcher_20261004T120000Z.dump
     python scripts/restore_database.py <dump> --target fund_watcher_restore_test
+    python scripts/restore_database.py <dump> --local --host localhost --port 5432
 """
 
 from __future__ import annotations
 
 import argparse
+import os
+import shutil
 import subprocess
 import sys
 from decimal import Decimal
@@ -37,12 +41,27 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--target-live", action="store_true", help="允许目标库等于当前库（需与 --yes 同用）")
     parser.add_argument("--yes", action="store_true", help="确认已理解覆盖风险")
     parser.add_argument("--keep-target", action="store_true", help="保留恢复后的库以便人工检查")
+    parser.add_argument("--local", action="store_true", help="使用本机 psql/pg_restore 而不是 Docker")
+    parser.add_argument("--host", default=url.host or "localhost", help="本机模式下数据库主机")
+    parser.add_argument("--port", type=int, default=url.port or 5432, help="本机模式下数据库端口")
+    parser.add_argument("--password", default=url.password or "", help="本机模式下数据库密码（PGPASSWORD）")
     return parser.parse_args()
 
 
-def _psql(container: str, database: str, user: str, sql: str) -> subprocess.CompletedProcess:
+def _local_env(args: argparse.Namespace) -> dict:
+    return {**os.environ, "PGPASSWORD": args.password}
+
+
+def _psql(args: argparse.Namespace, database: str, sql: str) -> subprocess.CompletedProcess:
+    if args.local:
+        return subprocess.run(
+            ["psql", "-h", args.host, "-p", str(args.port), "-U", args.user, "-d", database, "-c", sql],
+            capture_output=True,
+            text=True,
+            env=_local_env(args),
+        )
     return subprocess.run(
-        ["docker", "exec", container, "psql", "-U", user, "-d", database, "-c", sql],
+        ["docker", "exec", args.container, "psql", "-U", args.user, "-d", database, "-c", sql],
         capture_output=True,
         text=True,
     )
@@ -107,24 +126,34 @@ def main() -> int:
     if not dump.exists():
         print(f"找不到备份文件：{dump}")
         return 2
+    if args.local and (shutil.which("psql") is None or shutil.which("pg_restore") is None):
+        print("本机未找到 psql/pg_restore；去掉 --local 走 Docker，或安装 PostgreSQL 客户端。")
+        return 2
 
     target_db = args.target or f"{args.source_db}_restore_test"
     if target_db == args.source_db and not (args.target_live and args.yes):
         print(f"拒绝覆盖当前库 {target_db}；默认恢复到独立测试库，或显式 --target-live --yes。")
         return 2
 
-    print(f"恢复 {dump.name} → {target_db}（容器 {args.container}）")
-    drop = _psql(args.container, "postgres", args.user, f'DROP DATABASE IF EXISTS "{target_db}" WITH (FORCE)')
-    create = _psql(args.container, "postgres", args.user, f'CREATE DATABASE "{target_db}"')
+    mode = f"本机 {args.host}:{args.port}" if args.local else f"容器 {args.container}"
+    print(f"恢复 {dump.name} → {target_db}（{mode}）")
+    drop = _psql(args, "postgres", f'DROP DATABASE IF EXISTS "{target_db}" WITH (FORCE)')
+    create = _psql(args, "postgres", f'CREATE DATABASE "{target_db}"')
     if drop.returncode != 0 or create.returncode != 0:
         print(f"准备目标库失败：{drop.stderr.strip()} {create.stderr.strip()}")
         return 1
 
+    restore_command = (
+        ["pg_restore", "-h", args.host, "-p", str(args.port), "-U", args.user, "-d", target_db, "--no-owner"]
+        if args.local
+        else ["docker", "exec", "-i", args.container, "pg_restore", "-U", args.user, "-d", target_db, "--no-owner"]
+    )
     with dump.open("rb") as handle:
         restore = subprocess.run(
-            ["docker", "exec", "-i", args.container, "pg_restore", "-U", args.user, "-d", target_db, "--no-owner"],
+            restore_command,
             stdin=handle,
             capture_output=True,
+            env=_local_env(args) if args.local else None,
         )
     if restore.returncode != 0:
         print(f"恢复失败（exit {restore.returncode}）")
@@ -137,7 +166,7 @@ def main() -> int:
     reconciled = _reconcile(source_url, target_url)
 
     if not args.keep_target:
-        _psql(args.container, "postgres", args.user, f'DROP DATABASE IF EXISTS "{target_db}" WITH (FORCE)')
+        _psql(args, "postgres", f'DROP DATABASE IF EXISTS "{target_db}" WITH (FORCE)')
         print(f"\n已清理恢复库 {target_db}（--keep-target 可保留）。")
     if reconciled:
         print("恢复演练通过：行数与持仓合计一致。")

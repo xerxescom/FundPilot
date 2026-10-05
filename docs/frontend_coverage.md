@@ -20,9 +20,13 @@ Vue 前端位于 `frontend/`，是 FundPilot 的唯一前端工作台。所有�
 
 ## 通用交互约定
 
-- 共享组件：`EmptyState`（空态 + 可选操作按钮）与 `ErrorState`（错误态 + 重试）覆盖主要页面；`ReconcileResult` 渲染数据源对账差异表。
+- 共享组件：`EmptyState`（空态 + 可选操作按钮）与 `ErrorState`（错误态 + 重试）覆盖全部主要页面；`ReconcileResult` 渲染数据源对账差异表；`SnapshotTable` 把报告输入快照摊平成键值表（`utils/snapshot.ts` 纯函数，有 vitest 单测）。
 - 页面自建错误态时通过 `skipErrorToast` 关闭全局 toast，避免重复提示（见 `frontend/src/api/client.ts`）。
 - 404 表示"尚未分析/暂无数据"，是正常状态；其他错误才计入失败提示（如基金详情的分区警示条）。
+
+## 单元测试
+
+`npm run test`（vitest）覆盖三个纯函数模块：`api/format.ts`（金额/百分比/日期格式化边界）、`api/errors.ts`（axios 错误到中文提示的映射）、`utils/snapshot.ts`（快照摊平与容错）。
 
 ## 验收步骤
 

@@ -9,6 +9,13 @@ x-backend-build: &backend-build
   args:
     UV_INDEX_URL: ${DOCKER_UV_INDEX_URL:-}
 
+# 所有服务统一日志轮转，避免长期运行吃满磁盘
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
 services:
   postgres:
     image: postgres:16
@@ -26,7 +33,7 @@ services:
       interval: 10s
       timeout: 5s
       retries: 5
-
+    logging: *default-logging
   # 一次性迁移服务：与服务启动分离，backend/worker 等它成功后再启动
   migrate:
     build: *backend-build
@@ -40,7 +47,7 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
-
+    logging: *default-logging
   backend:
     build: *backend-build
     command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
@@ -66,7 +73,7 @@ services:
       timeout: 5s
       retries: 5
       start_period: 20s
-
+    logging: *default-logging
   # 独立批次 worker：消费每日更新批次，带租约与心跳
   worker:
     build: *backend-build
@@ -91,6 +98,43 @@ services:
       timeout: 10s
       retries: 3
       start_period: 15s
+    logging: *default-logging
+  # 定时备份（可选）：`docker compose --profile backup up -d backup` 启用。
+  # 用 postgres 镜像是因为 pg_dump 与服务端版本严格一致，且不必给后端镜像装客户端；
+  # 默认 profile 下不启动，不影响常规 up。
+  backup:
+    image: postgres:16
+    profiles: ["backup"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      PGHOST: postgres
+      PGUSER: ${DOCKER_POSTGRES_USER:-postgres}
+      PGPASSWORD: ${DOCKER_POSTGRES_PASSWORD:-postgres}
+      PGDATABASE: ${DOCKER_POSTGRES_DB:-fund_watcher}
+      BACKUP_INTERVAL_SECONDS: ${BACKUP_INTERVAL_SECONDS:-86400}
+      BACKUP_KEEP: ${BACKUP_KEEP:-14}
+    volumes:
+      - ./backups:/backups
+    restart: unless-stopped
+    logging: *default-logging
+    # 整个脚本作为 -c 的单个参数，避免 compose 把 command 拆成参数列表
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        while true; do
+          stamp=$$(date -u +%Y%m%dT%H%M%SZ)
+          if pg_dump -Fc -f "/backups/$${PGDATABASE}_$${stamp}.dump"; then
+            echo "备份完成：$${PGDATABASE}_$${stamp}.dump"
+          else
+            echo "备份失败，稍后重试"
+            rm -f "/backups/$${PGDATABASE}_$${stamp}.dump"
+          fi
+          ls -1t /backups/$${PGDATABASE}_*.dump 2>/dev/null | tail -n +$$((BACKUP_KEEP+1)) | xargs -r rm -f
+          sleep "$${BACKUP_INTERVAL_SECONDS}"
+        done
 
   # 前端静态构建产物由 nginx 托管，并反代 /api 到 backend
   frontend:
@@ -109,6 +153,7 @@ services:
       timeout: 5s
       retries: 3
       start_period: 10s
+    logging: *default-logging
 
 volumes:
   postgres_data:

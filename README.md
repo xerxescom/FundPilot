@@ -114,7 +114,7 @@ WORKER_METRICS_PORT=0
 
 ## 开发校验
 
-后端：
+后端（建议 Python **3.13**，与 Docker 镜像和 CI 一致；`uv venv --python 3.13`。3.14 目前有已知的 httptools 兼容问题，Playwright 配置里已用 `--http h11` 绕行）：
 
 ```bash
 .venv\Scripts\python -m pytest
@@ -171,6 +171,7 @@ Docker Compose（postgres → migrate → backend/worker → frontend，端口�
 copy .env.docker.example .env.docker     # 填写密钥
 docker compose --env-file .env.docker up -d --build
 docker compose --env-file .env.docker logs worker --tail 20
+docker compose --env-file .env.docker --profile backup up -d backup   # 可选：定时备份 sidecar
 ```
 
 ## 备份与恢复演练
