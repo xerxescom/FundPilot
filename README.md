@@ -141,6 +141,19 @@ set FUNDPILOT_TEST_POSTGRES_URL=postgresql+psycopg2://postgres:postgres@localhos
 
 推送与 PR 由 `.github/workflows/ci.yml` 覆盖：后端测试与 ruff、前端构建、PostgreSQL 迁移矩阵与集成测试、浏览器端到端测试。
 
+## 性能基线
+
+临时库上可复现的性能探针（`FUNDPILOT_PERF=1` + 库名含 `perf` 双重守卫）：
+
+```bash
+# 造合成数据（30 只基金 + 10 只股票 + 25 个持仓）
+FUNDPILOT_PERF=1 DATABASE_URL=postgresql+psycopg2://postgres:postgres@localhost:5432/fundpilot_perf   python scripts/seed_perf_data.py
+# 只读探针：打印耗时与 SQL 条数，--check 会按查询预算判定
+DATABASE_URL=postgresql+psycopg2://postgres:postgres@localhost:5432/fundpilot_perf   python scripts/perf_probe.py --check
+```
+
+查询预算（回归测试 `tests/test_query_budget.py` 同步固化了主要几项）：组合页单次加载 ≤ 80 条、`/dashboard/today` ≤ 60 条、数据健康 ≤ 10 条、评分排行 ≤ 30 条。
+
 ## 升级与发布
 
 本地/服务器（uv 流程）：
