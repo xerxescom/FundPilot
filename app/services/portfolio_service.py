@@ -399,9 +399,9 @@ def update_position(db: Session, position_id: int, data: dict) -> PortfolioPosit
         )
         if has_transactions:
             raise ValueError("该持仓已由交易流水管理，不能直接修改份额、成本或买入日期；请通过交易记录调整")
+    # data 中出现的键一律赋值（含显式 null）：调用方用 exclude_unset 区分“未提供”与“置空”
     for key, value in data.items():
-        if value is not None:
-            setattr(position, key, value)
+        setattr(position, key, value)
     db.commit()
     db.refresh(position)
     return position

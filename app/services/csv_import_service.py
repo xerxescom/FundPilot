@@ -318,6 +318,7 @@ def build_row(db: Session, cells: list[str], detection: dict, row_index: int,
                 row.update(status="error", reason="拆分/送股行缺少份额变动")
                 return row
         else:
+            # 成交数量与成交价格至少要有一个，否则无法折算份额（不接受静默占位）
             if amount is None and quantity is not None and price is not None:
                 amount = portfolio_service._quantize(quantity * price, "0.0001")
             if amount is None and net_amount is not None:
@@ -334,9 +335,21 @@ def build_row(db: Session, cells: list[str], detection: dict, row_index: int,
                     fee = Decimal("0")
             if quantity is not None and price is not None and abs(quantity * price - amount) > Decimal("0.01"):
                 warnings.append("成交金额与数量×价格不一致，已按金额入账")
-            if direction in portfolio_service.SELL_TYPES and quantity is None and price is None:
-                row.update(status="error", reason="卖出/赎回行缺少数量与价格")
+            if quantity is None and price is None:
+                row.update(status="error", reason="缺少成交数量与成交价格，无法折算份额")
                 return row
+            if quantity is None:
+                if price <= 0:
+                    row.update(status="error", reason="成交价格无效，无法折算份额")
+                    return row
+                quantity = portfolio_service._quantize(amount / price, "0.0001")
+                warnings.append("成交数量缺失，已按 金额 ÷ 价格 折算")
+            elif price is None:
+                if quantity <= 0:
+                    row.update(status="error", reason="成交数量无效，无法折算份额")
+                    return row
+                price = portfolio_service._quantize(amount / quantity, "0.000001")
+                warnings.append("成交价格缺失，已按 金额 ÷ 数量 折算")
 
         parsed = {
             "trade_date": trade_date,
@@ -534,6 +547,26 @@ def _load_asset_transactions(db: Session) -> dict[tuple[str, str], list[Portfoli
     return grouped
 
 
+SPLIT_NAV_PLACEHOLDER = Decimal("1")  # 拆分没有成交价，用占位值（与 create_transaction 一致）
+
+
+def _derive_share_and_price(parsed: dict) -> tuple[Decimal, Decimal]:
+    """由「金额 + 数量/价格中的至少一个」折算份额与价格；两者都缺则拒绝而不是静默占位。"""
+    amount = parsed.get("amount")
+    share = parsed.get("quantity")
+    price = parsed.get("price")
+    if amount is None:
+        raise ValueError("缺少成交金额")
+    amount = Decimal(amount)
+    if share is not None and price is not None and Decimal(price) > 0:
+        return Decimal(share), Decimal(price)
+    if price is not None and Decimal(price) > 0:
+        return portfolio_service._quantize(amount / Decimal(price), "0.0001"), Decimal(price)
+    if share is not None and Decimal(share) != 0:
+        return Decimal(share), portfolio_service._quantize(amount / Decimal(share), "0.000001")
+    raise ValueError("缺少有效的成交数量与成交价格，无法折算份额")
+
+
 def simulate_ledger_rows(db: Session, rows: list[dict]) -> None:
     """对将入账的交易行做只读重放；会卖超的行标为 error（提交前就暴露）。"""
     existing = _load_asset_transactions(db)
@@ -548,9 +581,15 @@ def simulate_ledger_rows(db: Session, rows: list[dict]) -> None:
         events: list[tuple] = [(t.trade_date, 0, t.id, t) for t in existing.get(key, [])]
         for row in group:
             parsed = row["parsed"]
-            share = parsed["quantity"] if parsed["quantity"] is not None else (
-                parsed["amount"] / parsed["price"] if parsed["price"] else Decimal("0")
-            )
+            if parsed["trade_type"] in portfolio_service.SPLIT_TYPES:
+                share = Decimal(parsed["quantity"])
+            else:
+                try:
+                    share, _ = _derive_share_and_price(parsed)
+                except ValueError as exc:
+                    row["status"] = "error"
+                    row["reason"] = str(exc)
+                    continue
             event = SimpleNamespace(
                 trade_type=parsed["trade_type"],
                 share=share,
@@ -764,6 +803,11 @@ def _validate_commit_rows(db: Session, rows: list[dict]) -> list[dict]:
                 raise ValueError(f"第 {row.get('row_index')} 行：未知交易类型 {parsed.get('trade_type')}")
             if parsed.get("trade_date") is None or not parsed.get("asset_code"):
                 raise ValueError(f"第 {row.get('row_index')} 行：缺少日期或代码")
+            if parsed.get("trade_type") not in portfolio_service.SPLIT_TYPES:
+                try:  # HTTP 回传的行做防御性复检，缺价缺量不再静默占位
+                    _derive_share_and_price(parsed)
+                except ValueError as exc:
+                    raise ValueError(f"第 {row.get('row_index')} 行：{exc}") from exc
         else:
             if parsed.get("event_type") not in account_service.CASH_EVENT_TYPES:
                 raise ValueError(f"第 {row.get('row_index')} 行：未知现金事件类型 {parsed.get('event_type')}")
@@ -850,9 +894,10 @@ def commit_import(db: Session, *, batch_id: int, rows: list[dict]) -> dict:
             parsed = row["parsed"]
             if target == "trade":
                 _, asset_type, asset_code, ref = row["_insert"]
-                share = parsed.get("quantity")
-                if share is None:
-                    share = parsed["amount"] / parsed["price"] if parsed.get("price") else Decimal("0")
+                if parsed["trade_type"] in portfolio_service.SPLIT_TYPES:
+                    share, nav = Decimal(parsed["quantity"]), SPLIT_NAV_PLACEHOLDER
+                else:
+                    share, nav = _derive_share_and_price(parsed)
                 db.add(
                     PortfolioTransaction(
                         fund_code=asset_code,
@@ -861,7 +906,7 @@ def commit_import(db: Session, *, batch_id: int, rows: list[dict]) -> dict:
                         trade_date=parsed["trade_date"],
                         trade_type=parsed["trade_type"],
                         amount=portfolio_service._quantize(Decimal(parsed["amount"]), "0.0001"),
-                        nav=portfolio_service._quantize(Decimal(parsed["price"] or 1), "0.000001"),
+                        nav=portfolio_service._quantize(nav, "0.000001"),
                         share=portfolio_service._quantize(Decimal(share), "0.0001"),
                         fee=portfolio_service._quantize(Decimal(parsed["fee"] or 0), "0.0001"),
                         note=parsed.get("note"),

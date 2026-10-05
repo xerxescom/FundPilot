@@ -452,6 +452,78 @@ def test_rollback_status_guards_and_missing_batch(db_session):
         csv_import_service.rollback_import(db_session, batch_id=99999)
 
 
+def test_missing_price_and_quantity_is_row_error(db_session):
+    """只有金额、没有数量也没有价格：拒绝入账，不再静默按 nav=1 / share=0 记账。"""
+    rows = "2026-01-05,600519,贵州茅台,证券买入,,,15000,5,C900\n"
+    preview = csv_import_service.preview_import(
+        db_session, file_name="x.csv", content=_delivery_content(rows=rows)
+    )
+
+    row = preview["rows"][0]
+    assert row["status"] == "error"
+    assert "缺少成交数量与成交价格" in row["reason"]
+    assert preview["counts"]["importable"] == 0
+
+    # 防御性复检：即使客户端把行状态改成 ok 再回传，提交也会被拒绝
+    with pytest.raises(ValueError, match="缺少有效的成交数量与成交价格"):
+        csv_import_service.commit_import(
+            db_session,
+            batch_id=preview["batch_id"],
+            rows=[
+                {
+                    "row_index": 0,
+                    "target": "trade",
+                    "status": "ok",
+                    "parsed": {
+                        "trade_date": date(2026, 1, 5),
+                        "asset_type": "stock",
+                        "asset_code": "600519",
+                        "trade_type": "buy",
+                        "amount": Decimal("15000"),
+                        "fee": Decimal("5"),
+                        "price": None,
+                        "quantity": None,
+                    },
+                }
+            ],
+        )
+    assert _transaction_count(db_session) == 0
+
+
+def test_missing_price_is_derived_from_amount_over_quantity(db_session):
+    rows = "2026-01-05,600519,贵州茅台,证券买入,,10,15000,5,C901\n"
+    preview = csv_import_service.preview_import(
+        db_session, file_name="x.csv", content=_delivery_content(rows=rows)
+    )
+
+    row = preview["rows"][0]
+    assert row["status"] == "ok"
+    assert row["parsed"]["price"] == Decimal("1500")
+    assert any("成交价格缺失" in warning for warning in row["warnings"])
+
+    csv_import_service.commit_import(db_session, batch_id=preview["batch_id"], rows=[row])
+    stored = db_session.scalar(select(PortfolioTransaction))
+    assert stored.nav == Decimal("1500.000000")
+    assert stored.share == Decimal("10.0000")
+
+
+def test_missing_quantity_is_derived_from_amount_over_price(db_session):
+    rows = "2026-01-05,600519,贵州茅台,证券买入,1500,,15000,5,C902\n"
+    preview = csv_import_service.preview_import(
+        db_session, file_name="x.csv", content=_delivery_content(rows=rows)
+    )
+
+    row = preview["rows"][0]
+    assert row["status"] == "ok"
+    assert row["parsed"]["quantity"] == Decimal("10.0000")
+    assert any("成交数量缺失" in warning for warning in row["warnings"])
+
+    csv_import_service.commit_import(db_session, batch_id=preview["batch_id"], rows=[row])
+    stored = db_session.scalar(select(PortfolioTransaction))
+    assert stored.share == Decimal("10.0000")
+    assert stored.nav == Decimal("1500.000000")
+
+
 def test_commit_rejects_rolled_back_batch(db_session):
     preview = csv_import_service.preview_import(
         db_session, file_name="d.csv", content=_delivery_content()

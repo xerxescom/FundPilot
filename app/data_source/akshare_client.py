@@ -64,7 +64,7 @@ class AkshareFundDataSource(FundDataSource):
                 "nav_date": pd.to_datetime(raw[date_col], errors="coerce").dt.date,
                 "unit_nav": pd.to_numeric(raw[unit_col], errors="coerce"),
                 "accumulated_nav": pd.to_numeric(raw[acc_col], errors="coerce") if acc_col else None,
-                "daily_return": self._normalize_return(raw[return_col]) if return_col else None,
+                "daily_return": self._normalize_daily_return(raw[return_col]) if return_col else None,
                 "source": self.source_name,
             }
         )
@@ -118,7 +118,7 @@ class AkshareFundDataSource(FundDataSource):
                     "stock_code": raw[code_col].astype(str).str.extract(r"(\d+)", expand=False).fillna(raw[code_col].astype(str)),
                     "stock_name": raw[name_col].astype(str),
                     "industry": raw[industry_col].astype(str) if industry_col else None,
-                    "weight": self._normalize_return(raw[weight_col]),
+                    "weight": self._normalize_weight(raw[weight_col]),
                     "report_date": pd.to_datetime(raw[report_col], errors="coerce").dt.date if report_col else None,
                     "source": self.source_name,
                 }
@@ -271,7 +271,7 @@ class AkshareFundDataSource(FundDataSource):
                 "asset_code": code,
                 "price_date": pd.to_datetime(raw[date_col], errors="coerce").dt.date,
                 "close": pd.to_numeric(raw[close_col], errors="coerce"),
-                "daily_return": self._normalize_return(raw[return_col]) if return_col else None,
+                "daily_return": self._normalize_daily_return(raw[return_col]) if return_col else None,
                 "source": self.source_name,
             }
         )
@@ -296,13 +296,28 @@ class AkshareFundDataSource(FundDataSource):
         return None
 
     @staticmethod
-    def _normalize_return(series: pd.Series) -> pd.Series:
+    def _normalize_daily_return(series: pd.Series) -> pd.Series:
+        """日涨跌幅归一化：按**中位数**判断量纲，单条异常值不会翻转整段尺度。
+
+        中位数绝对值 > 0.05（5%）说明上游按百分数编码（如 1.2 表示 1.2%），整体 /100；
+        随后把 |x| > 0.5（单日 ±50%，现实中不存在）的值置为缺失，而不是当成真实收益。
+        """
         values = series.astype(str).str.replace("%", "", regex=False)
         numeric = pd.to_numeric(values, errors="coerce")
-        max_abs = numeric.abs().max(skipna=True)
-        if pd.notna(max_abs) and max_abs > 1:
+        median_abs = numeric.abs().median(skipna=True)
+        if pd.notna(median_abs) and median_abs > 0.05:
             numeric = numeric / 100
+        numeric = numeric.where(numeric.abs() <= 0.5)
         return numeric
+
+    def _normalize_weight(series: pd.Series) -> pd.Series:
+        """持仓权重归一化：中位数 > 0.5 视为百分数编码；结果限制在 [0, 1]。"""
+        values = series.astype(str).str.replace("%", "", regex=False)
+        numeric = pd.to_numeric(values, errors="coerce")
+        median_abs = numeric.abs().median(skipna=True)
+        if pd.notna(median_abs) and median_abs > 0.5:
+            numeric = numeric / 100
+        return numeric.where((numeric >= 0) & (numeric <= 1))
 
     @staticmethod
     def _normalize_asset_code(asset_code: str) -> str:

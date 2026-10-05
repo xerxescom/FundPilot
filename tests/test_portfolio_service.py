@@ -419,6 +419,16 @@ def test_delete_transaction_endpoint_returns_400_on_replay_failure(db_session):
     assert len(list_transactions(db_session)) == 2
 
 
+def test_update_position_can_clear_nullable_fields(db_session):
+    position = _add_manual_position(db_session, note="手工录入")
+
+    updated = update_position(db_session, position.id, {"cost_nav": None, "note": None})
+
+    assert updated.cost_nav is None
+    assert updated.note is None
+    assert updated.holding_share == Decimal("1000.0000")  # 未提供的字段不受影响
+
+
 def test_update_position_rejects_ledger_managed_fields(db_session):
     create_transaction(
         db_session,
