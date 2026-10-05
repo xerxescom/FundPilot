@@ -94,6 +94,8 @@ def ensure_schema_compatibility() -> None:
             "columns": columns_for("alert_event"),
             "missing": {
                 "status": "VARCHAR(20) DEFAULT 'unread'",
+                "resolved_at": "TIMESTAMP",
+                "evidence_json": "JSON",
             },
         },
         "portfolio_position": {

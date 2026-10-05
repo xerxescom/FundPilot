@@ -47,6 +47,12 @@
             <el-button size="small" @click="emit('single-update', alert.id, 'ignored')">
               忽略
             </el-button>
+            <router-link v-if="alert.fund_code" :to="`/funds/${alert.fund_code}`" class="alert-link">
+              查看基金
+            </router-link>
+            <el-tag v-if="evidenceDate(alert)" size="small" type="info" effect="plain">
+              {{ evidenceDate(alert) }}
+            </el-tag>
           </div>
         </template>
       </el-alert>
@@ -89,6 +95,13 @@ function onBatch(status: string) {
     status
   );
 }
+
+/** 证据日期（净值/指标日期），帮助判断这是哪一天触发的。 */
+function evidenceDate(alert: Alert): string {
+  const evidence = alert.evidence as Record<string, unknown> | null | undefined;
+  const value = evidence?.nav_date || evidence?.calc_date;
+  return value ? String(value).slice(0, 10) : "";
+}
 </script>
 
 <style scoped>
@@ -126,5 +139,17 @@ function onBatch(status: string) {
   gap: 6px;
   margin-top: 8px;
   flex-wrap: wrap;
+  align-items: center;
+}
+
+.alert-link {
+  margin-left: 4px;
+  font-size: 13px;
+  color: var(--el-color-primary);
+  text-decoration: none;
+}
+
+.alert-link:hover {
+  text-decoration: underline;
 }
 </style>

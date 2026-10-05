@@ -133,6 +133,11 @@ def verify_fresh(admin_engine, admin_url: str) -> None:
                 column_exists(engine, "portfolio_import_batch", column),
                 f"全新库存在 portfolio_import_batch.{column}",
             )
+        for column in ("resolved_at", "evidence_json"):
+            check(
+                column_exists(engine, "alert_event", column),
+                f"全新库存在 alert_event.{column}",
+            )
         check(
             current_revision(engine) == head_revision(),
             "全新库版本为 head",
@@ -196,6 +201,11 @@ def verify_legacy(admin_engine, admin_url: str) -> None:
             check(
                 column_exists(engine, "portfolio_import_batch", column),
                 f"升级后存在 portfolio_import_batch.{column}",
+            )
+        for column in ("resolved_at", "evidence_json"):
+            check(
+                column_exists(engine, "alert_event", column),
+                f"升级后存在 alert_event.{column}",
             )
         with engine.connect() as conn:
             log_count = conn.execute(text("SELECT count(*) FROM task_run_log")).scalar()

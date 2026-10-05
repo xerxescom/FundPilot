@@ -267,8 +267,9 @@ async function updateAlert(id: number, status: string) {
 }
 
 async function batchUpdate(ids: number[], status: string) {
-  await Promise.all(ids.map((id) => api.updateAlert(id, status)));
-  ElMessage.success(`已批量更新 ${ids.length} 条预警`);
+  // 一次批量 PATCH（原先每条一个请求）
+  const result = await api.updateAlertsBatch(ids, status);
+  ElMessage.success(`已批量更新 ${result.updated} 条预警`);
   await load();
 }
 

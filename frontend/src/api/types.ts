@@ -99,6 +99,10 @@ export interface Alert {
   status: string;
   is_read: boolean;
   created_at: string;
+  /** 条件恢复自动过期的时间；再次触发会清空 */
+  resolved_at?: Nullable<string>;
+  /** 触发证据（净值日期、跳转路由等） */
+  evidence?: Nullable<Record<string, unknown>>;
 }
 
 export interface AnalysisStep {

@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session
 from app.core.thresholds import get_thresholds
 from app.db.models import FundNav, Watchlist
 from app.db.models.fund import FundInfo
-from app.services.alert_service import _upsert_alert
+from app.services.alert_service import upsert_alert
 
 
 def fund_return_matrix(db: Session) -> pd.DataFrame:
@@ -77,13 +77,15 @@ def generate_correlation_alerts(db: Session) -> list:
         a_label = f"{pair['fund_a_name']}({pair['fund_a']})"
         b_label = f"{pair['fund_b_name']}({pair['fund_b']})"
         alerts.append(
-            _upsert_alert(
+            upsert_alert(
                 db,
                 "high_correlation",
                 pair["fund_a"],
                 "medium",
                 f"{a_label} 与 {b_label} 相关性过高",
                 f"近日日收益率相关系数为 {pair['correlation']:.2f}，可能存在重复配置。",
+                evidence={"route": "/correlation", "fund_b": pair["fund_b"]},
             )
         )
+    db.commit()  # 一轮相关性预警只提交一次
     return alerts

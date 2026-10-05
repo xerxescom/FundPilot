@@ -1,6 +1,6 @@
 from datetime import datetime
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 
 class AlertOut(BaseModel):
@@ -16,8 +16,18 @@ class AlertOut(BaseModel):
     status: str = "unread"
     is_read: bool
     created_at: datetime
+    resolved_at: datetime | None = None
+    evidence: dict | None = None
 
 
 class AlertUpdate(BaseModel):
     status: str
 
+
+class AlertBatchUpdate(BaseModel):
+    ids: list[int] = Field(min_length=1, max_length=500)
+    status: str
+
+
+class AlertBatchUpdateOut(BaseModel):
+    updated: int
