@@ -164,6 +164,7 @@ DATABASE_URL=postgresql+psycopg2://postgres:postgres@localhost:5432/fundpilot_pe
 4. 执行迁移（与服务启动分开）：`alembic upgrade head`；`GET /readyz` 会核对数据库版本是否为 head。
 5. 启动后端、worker（`python -m app.worker`）与前端；开发环境 `AUTO_CREATE_TABLES=true` 会自动补附加列，正式环境应关闭并由步骤 4 负责。
 6. 存量手工/截图持仓如需变成显式期初账本事件：先 `python scripts/backfill_opening_holdings.py` 预览，确认后 `--apply --yes`。
+7. 升级后补齐股票/ETF 的不复权收盘价（估值口径）：先 `python scripts/backfill_raw_prices.py` 预览（关注 raw≠close 行数与上游缺失），确认后 `--apply --yes`。
 
 Docker Compose（postgres → migrate → backend/worker → frontend，端口默认只绑定 127.0.0.1）：
 

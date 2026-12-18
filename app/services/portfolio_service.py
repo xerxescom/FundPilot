@@ -25,6 +25,15 @@ LEDGER_MANAGED_FIELDS = {"holding_amount", "holding_share", "cost_nav", "buy_dat
 DRAWDOWN_WINDOW = 30
 MIN_DRAWDOWN_DAYS = 2
 
+# ---------------------------------------------------------------- 价格口径
+
+# close 为前复权（收益序列）；估值与成本口径需要不复权价（raw_close），缺失时显式回退并提示
+PRICE_CALIBER_RAW = "raw"
+PRICE_CALIBER_ADJUSTED_FALLBACK = "adjusted_fallback"
+PRICE_CALIBER_NAV = "nav"
+RAW_CLOSE_FALLBACK_NOTE = "缺少不复权收盘价，暂以前复权价估值；若发生分红或拆分，盈亏会与账本不一致"
+
+
 # ---------------------------------------------------------------- 请求级只读缓存
 
 _READ_CACHE_KEY = "_fundpilot_read_cache"
@@ -489,15 +498,27 @@ def _snapshot_maps(db: Session, keys: list[tuple[str, str]]) -> dict[tuple[str, 
             snapshots[(asset_type, code)] = {
                 "name": fund_names.get(code),
                 "price": Decimal(nav.unit_nav) if usable else None,
+                "price_caliber": PRICE_CALIBER_NAV,
+                "price_note": None,
                 "price_date": nav.nav_date if usable else None,
                 "price_source": nav.source if usable else None,
             }
         else:
             price = price_map.get(code)
-            usable = price is not None and price.close is not None
+            has_raw = price is not None and price.raw_close is not None
+            has_adjusted = price is not None and price.close is not None
+            usable = has_raw or has_adjusted
             snapshots[(asset_type, code)] = {
                 "name": asset_names.get(code),
-                "price": Decimal(price.close) if usable else None,
+                "price": Decimal(price.raw_close if has_raw else price.close) if usable else None,
+                "price_caliber": (
+                    PRICE_CALIBER_RAW
+                    if has_raw
+                    else (PRICE_CALIBER_ADJUSTED_FALLBACK if has_adjusted else None)
+                ),
+                "price_note": (
+                    None if has_raw else (RAW_CLOSE_FALLBACK_NOTE if has_adjusted else None)
+                ),
                 "price_date": price.price_date if usable else None,
                 "price_source": price.source if usable else None,
             }
@@ -551,6 +572,8 @@ def position_summary(
         "fund_name": snapshot["name"] if asset_type == "fund" else None,
         "latest_price": latest,
         "latest_nav": latest if asset_type == "fund" else None,
+        "price_caliber": snapshot.get("price_caliber"),
+        "price_note": snapshot.get("price_note"),
         "price_date": snapshot["price_date"],
         "price_source": snapshot["price_source"],
         "missing_reason": missing_reason,
@@ -633,13 +656,31 @@ def _build_overview(db: Session) -> dict:
         "drawdown_1m": detail["drawdown_1m"],
         "drawdown_basis": detail["basis"],
         "positions": summaries,
+        "price_caliber_note": _price_caliber_note(summaries),
     }
+
+
+def _price_caliber_note(summaries: list[dict]) -> str | None:
+    """有持仓回退为前复权价时给出汇总提示（估值口径降级，不改变 is_complete）。"""
+    fallback = [
+        summary["asset_code"]
+        for summary in summaries
+        if summary.get("price_caliber") == PRICE_CALIBER_ADJUSTED_FALLBACK
+    ]
+    if not fallback:
+        return None
+    codes = "、".join(sorted(set(fallback))[:5])
+    suffix = " 等" if len(set(fallback)) > 5 else ""
+    return (
+        f"{len(set(fallback))} 个持仓缺少不复权收盘价（{codes}{suffix}），已回退以前复权价估值；"
+        "涉及分红或拆分的累计盈亏可能有偏差，请同步行情或执行 scripts/backfill_raw_prices.py 补全"
+    )
 
 
 def _price_history_map(
     db: Session, keys: list[tuple[str, str]]
-) -> dict[tuple[str, str], list[tuple[date, Decimal]]]:
-    """批量取资产的全部有效价格历史（按日期升序），键为 (asset_type, asset_code)。"""
+) -> tuple[dict[tuple[str, str], list[tuple[date, Decimal]]], list[str]]:
+    """批量取资产的全部有效价格历史（按日期升序），返回 (历史, 回退为前复权价的资产代码)。"""
     unique_keys = list(dict.fromkeys(keys))
     fund_codes = [code for asset_type, code in unique_keys if asset_type == "fund"]
     listed_key_by_code = {
@@ -655,18 +696,30 @@ def _price_history_map(
         ).all()
         for code, day, value in rows:
             history.setdefault(("fund", code), []).append((day, Decimal(value)))
+    adjusted_fallback: set[str] = set()
     if listed_codes:
         rows = db.execute(
-            select(AssetPriceDaily.asset_code, AssetPriceDaily.price_date, AssetPriceDaily.close)
+            select(
+                AssetPriceDaily.asset_code,
+                AssetPriceDaily.price_date,
+                AssetPriceDaily.close,
+                AssetPriceDaily.raw_close,
+            )
             .where(
                 AssetPriceDaily.asset_code.in_(listed_codes),
-                AssetPriceDaily.close.is_not(None),
+                (AssetPriceDaily.close.is_not(None)) | (AssetPriceDaily.raw_close.is_not(None)),
             )
             .order_by(AssetPriceDaily.asset_code.asc(), AssetPriceDaily.price_date.asc())
         ).all()
-        for code, day, value in rows:
+        for code, day, close, raw_close in rows:
+            # 估值口径：逐行优先不复权价，缺失回退前复权价并登记
+            if raw_close is not None:
+                value = raw_close
+            else:
+                value = close
+                adjusted_fallback.add(code)
             history.setdefault(listed_key_by_code[code], []).append((day, Decimal(value)))
-    return history
+    return history, sorted(adjusted_fallback)
 
 
 def portfolio_drawdown_detail(db: Session) -> dict:
@@ -684,7 +737,7 @@ def _build_drawdown_detail(db: Session) -> dict:
         for item in list_positions(db)
         if item.holding_share is not None and Decimal(item.holding_share) > 0
     ]
-    history = _price_history_map(db, [_identity(item) for item in positions])
+    history, adjusted_fallback_codes = _price_history_map(db, [_identity(item) for item in positions])
     series: dict[str, pd.Series] = {}
     excluded: list[str] = []
     for position in positions:
@@ -704,6 +757,8 @@ def _build_drawdown_detail(db: Session) -> dict:
         "aligned_days": 0,
         "included_asset_count": len(series),
         "excluded_asset_codes": excluded,
+        "price_caliber": "raw_with_adjusted_fallback" if adjusted_fallback_codes else "raw",
+        "adjusted_fallback_asset_codes": adjusted_fallback_codes,
         "start_date": None,
         "end_date": None,
     }
@@ -848,11 +903,13 @@ def _upsert_screenshot_asset_metadata(
     elif holding.asset_name:
         asset.asset_name = holding.asset_name
     if snapshot_price is not None:
+        # 券商截图是不复权价：写入估值序列 raw_close，不动前复权序列 close/daily_return
         price = db.scalar(select(AssetPriceDaily).where(AssetPriceDaily.asset_code == asset_code, AssetPriceDaily.price_date == as_of_date))
+        quantized = _quantize(Decimal(snapshot_price), "0.000001")
         if price is None:
-            db.add(AssetPriceDaily(asset_code=asset_code, price_date=as_of_date, close=_quantize(Decimal(snapshot_price), "0.000001"), daily_return=None, source="citic_screenshot"))
+            db.add(AssetPriceDaily(asset_code=asset_code, price_date=as_of_date, close=None, raw_close=quantized, daily_return=None, source="citic_screenshot"))
         else:
-            price.close = _quantize(Decimal(snapshot_price), "0.000001")
+            price.raw_close = quantized
             price.source = "citic_screenshot"
 
 

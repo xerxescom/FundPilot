@@ -260,3 +260,16 @@ AI 验收样本至少覆盖：缺行情、过期行情、正常比较、评分�
 - 交付硬化：compose 全服务日志轮转（`json-file` 10m×3）；新增可选 `backup` sidecar（`--profile backup`，postgres 镜像内 `pg_dump` + 按 `BACKUP_KEEP` 清理，不发布端口）；`restore_database.py` 增加 `--local`，CI 的 postgres job 每轮执行「建演练库 → 迁移 → `scripts/seed_backup_drill.py` 造数 → 备份 → 恢复 → 对账」；CI 统一 Python 3.13（与 Dockerfile 一致，README 说明本地建议 3.13）；新增 vitest（`npm run test`）覆盖 `format.ts`/`errors.ts`/`utils/snapshot.ts` 三个纯函数模块，CI frontend job 增加该步骤。
 - 验证：后端 245 项测试通过（新增查询预算、批量对拍、预警生命周期、CSV 缺价、归一化、账户置空等约 20 项）；迁移矩阵 50 项检查；ruff、前端 typecheck/build、Playwright 9 条流程通过；本地完成一次备份→恢复演练（Docker 模式，行数与持仓合计全部对平）。
 - 已知限制（本轮新增）：`account_summary` 即使跳过 returns 仍是 16 条查询（常量级，非 N+1）；请求级缓存依赖「读路径不 flush」的约定，写路径靠事件失效兜底；预警 `expired` 是新状态，前端标签与筛选需按需补充；备份 sidecar 为可选 profile，默认 `up` 不会启动。
+
+## 12. 估值口径：不复权价（2026-10-05）
+
+回应 `docs/iteration_plan.md:36` 与 `docs/usability_roadmap.md:46,209` 长期标注的欠账：估值一直使用前复权价，与券商原始成本不同口径。
+
+- 双价列：`asset_price_daily.raw_close`（不复权，`0012_asset_price_raw_close`）；`close` 保持前复权（收益序列，`daily_return` 与之同口径），存量数据零搬迁。
+- 摄取：同一次同步抓 `adjust=""` 与 `adjust="qfq"` 两份；前复权必成功（保持现失败语义），不复权尽力而为——失败只降级并 warning，已在批次质量步骤显性暴露（`缺少不复权收盘价（估值已回退为前复权价）`）。
+- 消费方：组合估值（`_snapshot_maps`）、持仓回撤模拟（`_price_history_map`）、账户曲线与 TWR/XIRR（`_price_series_map`）逐行优先 `raw_close`，缺失回退 `close` 并在三处标注（持仓行 `price_caliber`/`price_note`、总览 `price_caliber_note`、账户 `coverage.adjusted_fallback_assets` + notes）。基金净值路径不受影响（无复权概念）。
+- 截图导入改写 `raw_close`（券商快照本身即不复权价），不再污染前复权列。
+- 回填脚本 `scripts/backfill_raw_prices.py`：默认 dry-run，只补空值；截图来源行在上游缺失时按"快照即原始价"复制；预览表打出 raw≠close 行数作为口径差异的 sanity 信号。
+- **行为变化（有意为之）**：未记录分红的区间现在显示除息下跌——会计上正确，且恒等式 `累计盈亏 = 已实现 + 未实现 + 其他收益` 更准（此前 qfq 隐含再投资与账本现金分红**重复计算**，TWR/XIRR 会出现假收益）。已有单测对照：同一除息场景，不复权 + 已记录现金分红 → 曲线持平、TWR=0；回退前复权 → 出现 +0.5% 假收益并给出口径提示。
+- 验证：后端 259 项测试（新增 `tests/test_price_caliber.py` 9 项与回填纯函数 4 项）、ruff、前端 typecheck/vitest/build、Playwright 10 条（新增口径标签用例）。
+- 已知限制（本轮新增）：上游无不复权数据的老股/退市股会长期回退为前复权并持续提示；同一资产历史中部分日期缺 raw 时边界处会有小台阶（回填后应罕见）；**分红/拆分自动识别仍未做**——它是本轮的天然下一步（候选 → 预览确认入账，复用导入批次与整批回滚），届时除息缺口可由账本事件补齐。

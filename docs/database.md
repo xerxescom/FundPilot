@@ -10,7 +10,7 @@ FundPilot 使用 SQLAlchemy ORM 和 Alembic 管理数据库结构。开发期可
 - `fund_score`：规则评分、评级、分项分和推荐理由。
 - `watchlist`：自选基金，包含基金名称、行业/主题、分组和状态。
 - `asset_info`：股票与 ETF 的基础信息，包含资产类型、市场、币种和数据源。
-- `asset_price_daily`：股票与 ETF 的日线收盘价和日涨跌幅。
+- `asset_price_daily`：股票与 ETF 日线。`close` 为**前复权**（收益序列，`daily_return` 与之同口径）；`raw_close` 为**不复权**（估值口径，与券商成本一致，`0012_asset_price_raw_close` 新增，允许为空）。估值/账户曲线/回撤逐行优先 `raw_close`，缺失时回退 `close` 并在接口与界面标注；`scripts/backfill_raw_prices.py` 用于补齐存量行。
 - `portfolio_position`：本地汇总持仓；保留 `fund_code` 兼容历史数据，新增 `asset_type` 与 `asset_code` 统一表示基金、股票和 ETF。
 - `portfolio_transaction`：统一交易流水，支持买入、卖出、申购、赎回、红利再投、拆分与期初事件；按资产类型重算剩余成本与数量，卖出时确定性写入 `realized_pnl`（已实现盈亏）；`external_ref`（券商编号或内容哈希，唯一索引）、`source`、`import_batch_id` 支持去重与批次追溯。
 - `portfolio_cash_event`：账户级现金事件（出入金/分红/利息/费用/调整/期初现金），金额带符号；现金余额不落库，按事件 + 交易现金流推导。
@@ -29,4 +29,4 @@ FundPilot 使用 SQLAlchemy ORM 和 Alembic 管理数据库结构。开发期可
 - 正式环境：使用 Alembic 迁移，避免隐式改表。
 - 数据源可能延迟或字段变化，业务服务需要保留空值和失败提示。
 - 从旧版本升级时，执行 `uv run alembic upgrade head`；`0006_unified_assets` 会将已有基金持仓和交易回填为 `asset_type=fund`、`asset_code=fund_code`。
-- 仅新增列的迁移（0002/0006/0007/0008/0010/0011）按约定在降级时保留列，避免破坏性丢失；`scripts/verify_migrations.py` 的降级断言因此回退到 `0008_task_batch` 而不是 `-1`，head 版本由 alembic 脚本目录动态推导。
+- 仅新增列的迁移（0002/0006/0007/0008/0010/0011/0012）按约定在降级时保留列，避免破坏性丢失；`scripts/verify_migrations.py` 的降级断言因此回退到 `0008_task_batch` 而不是 `-1`，head 版本由 alembic 脚本目录动态推导。

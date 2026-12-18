@@ -131,6 +131,7 @@ def seed() -> dict[str, int]:
                 series.append(price)
                 price_rows.append({"asset_code": code, "price_date": day,
                                    "close": price.quantize(Decimal("0.01")),
+                                   "raw_close": price.quantize(Decimal("0.01")),
                                    "daily_return": None, "source": "perf"})
             price_index[code] = series
         for chunk in range(0, len(price_rows), 5000):

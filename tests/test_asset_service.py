@@ -21,6 +21,7 @@ def test_stock_transaction_uses_latest_stock_price(db_session):
             asset_code="600519",
             price_date=date.today(),
             close=Decimal("1600"),
+            raw_close=Decimal("1580"),
             daily_return=Decimal("0.01"),
             source="test",
         )
@@ -45,9 +46,11 @@ def test_stock_transaction_uses_latest_stock_price(db_session):
 
     assert summary["asset_type"] == "stock"
     assert summary["asset_name"] == "贵州茅台"
-    assert summary["latest_price"] == Decimal("1600")
-    assert summary["current_value"] == Decimal("16000")
-    assert summary["profit_amount"] == Decimal("1000")
+    # 估值口径：优先不复权价（1580），前复权价（1600）仅用于收益序列
+    assert summary["latest_price"] == Decimal("1580.000000")
+    assert summary["price_caliber"] == "raw"
+    assert summary["current_value"] == Decimal("15800")  # 10 份 × 1580（不复权）
+    assert summary["profit_amount"] == Decimal("800")
 
 
 def test_stock_sell_rebuilds_remaining_cost(db_session):

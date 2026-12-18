@@ -337,6 +337,7 @@ def _returns_quality(is_complete: bool, coverage: dict) -> dict:
         "is_complete": bool(is_complete),
         "cost_fallback_days": coverage.get("cost_fallback_days", 0),
         "missing_price_assets": coverage.get("missing_price_assets", []),
+        "adjusted_fallback_assets": coverage.get("adjusted_fallback_assets", []),
     }
 
 
@@ -424,6 +425,11 @@ def _returns_block(
         block_notes.append(
             f"{len(quality['missing_price_assets'])} 个持仓缺少行情，收益指标按成本口径计算"
         )
+    if quality["adjusted_fallback_assets"]:
+        block_notes.append(
+            f"{len(quality['adjusted_fallback_assets'])} 个持仓价格口径部分回退为前复权价，"
+            "TWR/XIRR 可能与实际口径有偏差"
+        )
 
     twr = return_metrics.link_returns(sub_returns)
     if days >= return_metrics.MIN_ANNUALIZE_DAYS:
@@ -490,18 +496,21 @@ def _price_series(db: Session, asset_type: str, asset_code: str, until: date) ->
         select(AssetPriceDaily)
         .where(
             AssetPriceDaily.asset_code == asset_code,
-            AssetPriceDaily.close.is_not(None),
+            (AssetPriceDaily.close.is_not(None)) | (AssetPriceDaily.raw_close.is_not(None)),
             AssetPriceDaily.price_date <= until,
         )
         .order_by(AssetPriceDaily.price_date.asc())
     )
-    return [(item.price_date, Decimal(item.close)) for item in rows]
+    return [
+        (item.price_date, Decimal(item.raw_close if item.raw_close is not None else item.close))
+        for item in rows
+    ]
 
 
 def _price_series_map(
     db: Session, keys: list[tuple[str, str]], until: date
-) -> dict[tuple[str, str], list[tuple[date, Decimal]]]:
-    """批量取资产价格历史（升序）；未命中行情的资产不出现在结果里，语义同单资产查询。"""
+) -> tuple[dict[tuple[str, str], list[tuple[date, Decimal]]], list[str]]:
+    """批量取资产价格历史（升序）+ 回退为前复权价的资产；未命中行情的资产不出现。"""
     fund_codes = [code for asset_type, code in keys if asset_type == "fund"]
     listed_key_by_code = {
         code: (asset_type, code) for asset_type, code in keys if asset_type != "fund"
@@ -519,19 +528,30 @@ def _price_series_map(
         ).all()
         for code, day, value in rows:
             series.setdefault(("fund", code), []).append((day, Decimal(value)))
+    adjusted_fallback: set[str] = set()
     if listed_key_by_code:
         rows = db.execute(
-            select(AssetPriceDaily.asset_code, AssetPriceDaily.price_date, AssetPriceDaily.close)
+            select(
+                AssetPriceDaily.asset_code,
+                AssetPriceDaily.price_date,
+                AssetPriceDaily.close,
+                AssetPriceDaily.raw_close,
+            )
             .where(
                 AssetPriceDaily.asset_code.in_(list(listed_key_by_code)),
-                AssetPriceDaily.close.is_not(None),
+                (AssetPriceDaily.close.is_not(None)) | (AssetPriceDaily.raw_close.is_not(None)),
                 AssetPriceDaily.price_date <= until,
             )
             .order_by(AssetPriceDaily.asset_code.asc(), AssetPriceDaily.price_date.asc())
         ).all()
-        for code, day, value in rows:
+        for code, day, close, raw_close in rows:
+            if raw_close is not None:
+                value = raw_close
+            else:
+                value = close
+                adjusted_fallback.add(code)
             series.setdefault(listed_key_by_code[code], []).append((day, Decimal(value)))
-    return series
+    return series, sorted(adjusted_fallback)
 
 
 def _first_event_date(db: Session) -> date | None:
@@ -676,7 +696,8 @@ def account_performance(
     ]
     for position in positions_without_transactions:
         relevant_keys.add(portfolio_service._identity(position))
-    price_history.update(_price_series_map(db, sorted(relevant_keys), end))
+    price_history_values, adjusted_fallback_assets = _price_series_map(db, sorted(relevant_keys), end)
+    price_history.update(price_history_values)
     for key in sorted(relevant_keys):
         ensure_asset(key)
 
@@ -829,6 +850,11 @@ def account_performance(
         notes.append(f"有 {cost_fallback_days} 个日期缺少持仓行情，已按成本估值")
     if missing_price_assets:
         notes.append(f"{len(missing_price_assets)} 个持仓没有任何行情数据，始终按成本估值")
+    if adjusted_fallback_assets:
+        notes.append(
+            f"有 {len(adjusted_fallback_assets)} 个持仓缺少部分不复权价，账户曲线在对应日期回退为前复权价；"
+            "含分红或拆分时收益可能有偏差"
+        )
 
     included = sorted({key[1] for key in price_series if price_series[key]})
     excluded = sorted(set(missing_price_assets))
@@ -840,6 +866,7 @@ def account_performance(
         "excluded_assets": excluded,
         "cost_fallback_days": cost_fallback_days,
         "missing_price_assets": excluded,
+        "adjusted_fallback_assets": adjusted_fallback_assets,
     }
     is_complete = cost_fallback_days == 0 and not excluded
     return _attach_benchmark(

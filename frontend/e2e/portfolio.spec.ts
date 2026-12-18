@@ -284,6 +284,33 @@ test("基金详情：部分板块失败时提示原因并可继续浏览", async
   await expect(page.getByText(/指标：指标服务异常/)).toBeVisible();
 });
 
+test("估值口径：截图导入的持仓按不复权价估值并标注", async ({ page, request }) => {
+  const code = `601${stamp}`; // 股票代码，避免与其它用例冲突
+  const response = await request.post("/api/v1/portfolio/screenshot/import", {
+    data: {
+      holdings: [
+        {
+          asset_code: code,
+          asset_type: "stock",
+          asset_name: "口径测试股",
+          holding_share: "100",
+          cost_price: "10",
+          current_price: "12",
+        },
+      ],
+      as_of_date: "2026-06-01",
+    },
+  });
+  expect(response.ok()).toBeTruthy();
+
+  await page.goto("/portfolio");
+  const row = positionRow(page, code);
+
+  await expect(row).toContainText("1200"); // 100 份 × 12（券商快照即不复权价）
+  await expect(row.locator(".el-tag", { hasText: "不复权价" })).toBeVisible();
+  await expect(panel(page, "账户收益（现金 + 持仓）")).toBeVisible();
+});
+
 test("CSV 导入回滚：整批删除已入账流水与持仓", async ({ page }) => {
   const rollbackCode = `6${stamp}`;
   const csv = [

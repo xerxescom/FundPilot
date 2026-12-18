@@ -56,6 +56,7 @@ def _seed(db, fund_count: int = 3, stock_count: int = 3) -> None:
                     asset_code=code,
                     price_date=START + timedelta(days=offset),
                     close=Decimal("10") + Decimal(offset) / 100,
+                    raw_close=Decimal("10") + Decimal(offset) / 100,
                 )
             )
     account_service.create_cash_event(

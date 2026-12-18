@@ -29,7 +29,9 @@ class AssetPriceDaily(Base):
     id: Mapped[int] = mapped_column(primary_key=True)
     asset_code: Mapped[str] = mapped_column(String(30), index=True)
     price_date: Mapped[date] = mapped_column(Date, index=True)
+    # close = 前复权（收益序列，daily_return 与之同口径）；raw_close = 不复权（估值口径，与券商成本一致）
     close: Mapped[Decimal | None] = mapped_column(Numeric(20, 6))
+    raw_close: Mapped[Decimal | None] = mapped_column(Numeric(20, 6))
     daily_return: Mapped[Decimal | None] = mapped_column(Numeric(12, 6))
     source: Mapped[str | None] = mapped_column(String(50))
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())

@@ -94,6 +94,9 @@ class PortfolioSummary(BaseModel):
     position: PortfolioOut
     latest_nav: Decimal | None
     latest_price: Decimal | None = None
+    # 估值价格口径：raw（不复权）/ adjusted_fallback（缺不复权价，回退前复权）/ nav（基金净值）
+    price_caliber: Literal["raw", "adjusted_fallback", "nav"] | None = None
+    price_note: str | None = None
     price_date: date | None = None
     price_source: str | None = None
     missing_reason: str | None = None
@@ -122,6 +125,8 @@ class DrawdownBasis(BaseModel):
     aligned_days: int
     included_asset_count: int
     excluded_asset_codes: list[str] = Field(default_factory=list)
+    price_caliber: str = "raw"
+    adjusted_fallback_asset_codes: list[str] = Field(default_factory=list)
     start_date: date | None = None
     end_date: date | None = None
 
@@ -143,6 +148,8 @@ class PortfolioOverview(BaseModel):
     drawdown_1m: Decimal | None = None
     drawdown_basis: DrawdownBasis | None = None
     positions: list[PortfolioSummary]
+    # 有持仓缺少不复权价时的汇总提示（估值口径降级）
+    price_caliber_note: str | None = None
     # 仅 ?include_diagnosis=true 时返回，复用同一次总览计算
     diagnosis: dict | None = None
 

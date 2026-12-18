@@ -98,6 +98,7 @@ def _execute_sync_listed(db: Session, item: TaskBatchItem, batch: TaskBatch, now
     outcome = _classify(db, item.asset_type, latest_date, batch)
     result = {
         "synced_rows": detail.get("synced_rows"),
+        "raw_synced_rows": detail.get("raw_synced_rows"),
         "latest_price_date": latest_date.isoformat() if latest_date else None,
     }
     return ItemOutcome(outcome.status, result, outcome.error_class, outcome.error_message)
@@ -119,9 +120,15 @@ def _execute_quality_fund(db: Session, item: TaskBatchItem, batch: TaskBatch, no
 
 def _execute_quality_listed(db: Session, item: TaskBatchItem, batch: TaskBatch, now: datetime) -> ItemOutcome:
     price = asset_service.latest_price(db, item.asset_code)
-    if price is None or price.close is None:
+    if price is None or (price.close is None and price.raw_close is None):
         return ItemOutcome("failed", None, "data_quality", "缺少行情数据")
-    payload = {"latest_price_date": price.price_date.isoformat(), "close": str(price.close)}
+    payload = {
+        "latest_price_date": price.price_date.isoformat(),
+        "raw_close": str(price.raw_close) if price.raw_close is not None else None,
+        "close": str(price.close) if price.close is not None else None,
+    }
+    if price.raw_close is None:
+        return ItemOutcome("failed", payload, "data_quality", "缺少不复权收盘价（估值已回退为前复权价）")
     return ItemOutcome("success", payload)
 
 

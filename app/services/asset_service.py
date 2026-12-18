@@ -52,7 +52,15 @@ def sync_listed_asset(db: Session, asset_code: str, asset_type: str = "stock") -
     synced_rows = _upsert_prices(db, prices)
     db.commit()
     db.refresh(asset)
-    return {"asset": asset, "synced_rows": synced_rows, "latest_price_date": _latest_price_date(db, code)}
+    raw_synced_rows = (
+        int(prices["raw_close"].notna().sum()) if not prices.empty and "raw_close" in prices else 0
+    )
+    return {
+        "asset": asset,
+        "synced_rows": synced_rows,
+        "raw_synced_rows": raw_synced_rows,
+        "latest_price_date": _latest_price_date(db, code),
+    }
 
 
 def price_history(db: Session, asset_code: str) -> list[AssetPriceDaily]:
@@ -102,12 +110,16 @@ def _upsert_prices(db: Session, prices: pd.DataFrame) -> int:
             "daily_return": _decimal_or_none(row.get("daily_return")),
             "source": row.get("source"),
         }
+        raw_close = _decimal_or_none(row.get("raw_close"))
         item = existing.get(values["price_date"])
         if item:
             for key, value in values.items():
                 setattr(item, key, value)
+            if raw_close is not None:
+                # 不复权价是尽力而为：上游缺失时保留已有值，不用 NULL 覆写（截图快照可能已提供原始价）
+                item.raw_close = raw_close
         else:
-            db.add(AssetPriceDaily(**values))
+            db.add(AssetPriceDaily(**values, raw_close=raw_close))
     return len(rows)
 
 

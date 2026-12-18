@@ -509,6 +509,7 @@ def test_stock_position_reports_price_date_and_source(db_session):
             asset_code="600519",
             price_date=date(2026, 5, 20),
             close=Decimal("10"),
+            raw_close=Decimal("10"),
             source="akshare",
         )
     )

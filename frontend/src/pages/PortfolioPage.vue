@@ -186,7 +186,27 @@
           <el-table-column prop="asset_code" label="代码" width="110" />
           <el-table-column prop="asset_name" label="名称" min-width="140" />
           <el-table-column prop="holding_share" label="持有数量" />
-          <el-table-column prop="latest_price" label="最新价格/净值" />
+          <el-table-column label="最新价格/净值" min-width="160">
+            <template #default="{ row }">
+              <el-tooltip v-if="row.price_note" :content="row.price_note" placement="top">
+                <span>{{ row.latest_price ?? "—" }}</span>
+              </el-tooltip>
+              <span v-else>{{ row.latest_price ?? "—" }}</span>
+              <el-tag
+                v-if="row.price_caliber === 'raw'"
+                class="caliber-tag"
+                size="small"
+                type="info"
+                effect="plain"
+              >不复权价</el-tag>
+              <el-tag
+                v-else-if="row.price_caliber === 'adjusted_fallback'"
+                class="caliber-tag"
+                size="small"
+                type="warning"
+              >回退为复权价</el-tag>
+            </template>
+          </el-table-column>
           <el-table-column label="行情日期">
             <template #default="{ row }">
               <el-tag v-if="row.missing_reason" type="warning" size="small">缺失</el-tag>
@@ -442,6 +462,8 @@ const positionRows = computed(() => (overview.value?.positions || []).map((item)
   asset_name: item.asset_name || item.fund_name || "",
   holding_share: item.position.holding_share,
   latest_price: item.latest_price ?? item.latest_nav,
+  price_caliber: item.price_caliber,
+  price_note: item.price_note,
   price_date: item.price_date,
   missing_reason: item.missing_reason,
   current_value: item.current_value,
@@ -736,4 +758,5 @@ onMounted(load);
 .import-toolbar { margin: 12px 0 8px; }
 .performance-chart { margin-top: 12px; }
 .chart-mode { margin-top: 12px; }
+.caliber-tag { margin-left: 6px; }
 </style>

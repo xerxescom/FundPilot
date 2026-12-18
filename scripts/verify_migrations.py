@@ -139,6 +139,10 @@ def verify_fresh(admin_engine, admin_url: str) -> None:
                 f"全新库存在 alert_event.{column}",
             )
         check(
+            column_exists(engine, "asset_price_daily", "raw_close"),
+            "全新库存在 asset_price_daily.raw_close",
+        )
+        check(
             current_revision(engine) == head_revision(),
             "全新库版本为 head",
             str(current_revision(engine)),
@@ -167,6 +171,7 @@ def verify_legacy(admin_engine, admin_url: str) -> None:
             conn.execute(text("DROP TABLE IF EXISTS task_batch_item"))
             conn.execute(text("DROP TABLE IF EXISTS task_batch"))
             conn.execute(text("DROP TABLE IF EXISTS trade_calendar"))
+            conn.execute(text("ALTER TABLE asset_price_daily DROP COLUMN IF EXISTS raw_close"))
             conn.execute(text("DROP TABLE IF EXISTS portfolio_cash_event"))
             conn.execute(text("DROP TABLE IF EXISTS portfolio_import_batch"))
             conn.execute(text("DROP INDEX IF EXISTS ix_portfolio_transaction_external_ref"))
@@ -207,6 +212,10 @@ def verify_legacy(admin_engine, admin_url: str) -> None:
                 column_exists(engine, "alert_event", column),
                 f"升级后存在 alert_event.{column}",
             )
+        check(
+            column_exists(engine, "asset_price_daily", "raw_close"),
+            "升级后存在 asset_price_daily.raw_close",
+        )
         with engine.connect() as conn:
             log_count = conn.execute(text("SELECT count(*) FROM task_run_log")).scalar()
             position_share = conn.execute(text("SELECT holding_share FROM portfolio_position")).scalar()

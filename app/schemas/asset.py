@@ -22,7 +22,9 @@ class AssetPriceOut(BaseModel):
 
     asset_code: str
     price_date: date
+    # close = 前复权（收益序列口径）；raw_close = 不复权（估值口径，允许为空）
     close: Decimal | None = None
+    raw_close: Decimal | None = None
     daily_return: Decimal | None = None
     source: str | None = None
 
@@ -30,6 +32,7 @@ class AssetPriceOut(BaseModel):
 class AssetSyncOut(BaseModel):
     asset: AssetOut
     synced_rows: int
+    raw_synced_rows: int | None = None
     latest_price_date: date | None = None
 
 

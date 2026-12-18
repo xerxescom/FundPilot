@@ -74,8 +74,48 @@ def test_screenshot_import_creates_snapshot_position_and_price(db_session):
     price = db_session.query(AssetPriceDaily).one()
     assert position.holding_amount == Decimal("15000.0000")
     assert asset.asset_name == "贵州茅台"
-    assert price.close == Decimal("1600.000000")
-    assert portfolio_overview(db_session)["positions"][0]["current_value"] == Decimal("16000.000000")
+    # 券商快照是不复权价：写入估值序列 raw_close，前复权列保持为空
+    assert price.raw_close == Decimal("1600.000000")
+    assert price.close is None
+    overview = portfolio_overview(db_session)
+    assert overview["positions"][0]["current_value"] == Decimal("16000.000000")
+    assert overview["positions"][0]["price_caliber"] == "raw"
+    assert overview["price_caliber_note"] is None
+
+
+def test_screenshot_import_keeps_existing_adjusted_series(db_session):
+    """已有前复权行时，截图只补 raw_close，不改写 close/daily_return。"""
+    db_session.add(
+        AssetPriceDaily(
+            asset_code="600519",
+            price_date=date(2026, 5, 20),
+            close=Decimal("1590.000000"),
+            raw_close=None,
+            daily_return=Decimal("0.010000"),
+            source="akshare",
+        )
+    )
+    db_session.commit()
+
+    import_screenshot_holdings(
+        db_session,
+        [
+            HoldingScreenshotDraft(
+                asset_code="600519",
+                asset_type="stock",
+                asset_name="贵州茅台",
+                holding_share=Decimal("10"),
+                cost_price=Decimal("1500"),
+                current_price=Decimal("1600"),
+            )
+        ],
+        as_of_date=date(2026, 5, 20),
+    )
+
+    price = db_session.query(AssetPriceDaily).one()
+    assert price.raw_close == Decimal("1600.000000")
+    assert price.close == Decimal("1590.000000")  # 复权序列不被覆盖
+    assert price.daily_return == Decimal("0.010000")
 
 
 def test_screenshot_import_does_not_overwrite_transaction_position(db_session):

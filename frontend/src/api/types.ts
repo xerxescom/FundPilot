@@ -296,6 +296,8 @@ export interface DrawdownBasis {
   aligned_days: number;
   included_asset_count: number;
   excluded_asset_codes: string[];
+  price_caliber?: string;
+  adjusted_fallback_asset_codes?: string[];
   start_date?: Nullable<string>;
   end_date?: Nullable<string>;
 }
@@ -316,6 +318,8 @@ export interface PortfolioOverview {
   max_weight?: Nullable<number>;
   drawdown_1m?: Nullable<number>;
   drawdown_basis?: Nullable<DrawdownBasis>;
+  /** 有持仓缺少不复权价时的汇总提示（估值口径降级） */
+  price_caliber_note?: Nullable<string>;
   /** 仅 ?include_diagnosis=true 时返回，复用同一次总览计算 */
   diagnosis?: Nullable<PortfolioDiagnosis>;
   positions: Array<{
@@ -332,6 +336,9 @@ export interface PortfolioOverview {
     };
     latest_nav?: Nullable<number>;
     latest_price?: Nullable<number>;
+    /** 估值价格口径：raw（不复权）/ adjusted_fallback（缺不复权价，回退前复权）/ nav（基金净值） */
+    price_caliber?: Nullable<"raw" | "adjusted_fallback" | "nav">;
+    price_note?: Nullable<string>;
     price_date?: Nullable<string>;
     price_source?: Nullable<string>;
     missing_reason?: Nullable<string>;
@@ -595,6 +602,7 @@ export interface AccountPerformance {
     excluded_assets: string[];
     cost_fallback_days: number;
     missing_price_assets: string[];
+    adjusted_fallback_assets?: string[];
   };
   is_complete: boolean;
   basis: string;

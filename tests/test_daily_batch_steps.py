@@ -129,7 +129,7 @@ def test_sync_listed_retries_once_then_succeeds(db_session, monkeypatch):
         status="queued", idempotency_key=f"{batch.idempotency_key}:sync_nav:stock:600519",
     )
     db_session.add(listed)
-    db_session.add(AssetPriceDaily(asset_code="600519", price_date=TRADE_DATE, close=Decimal("10")))
+    db_session.add(AssetPriceDaily(asset_code="600519", price_date=TRADE_DATE, close=Decimal("10"), raw_close=Decimal("10")))
     db_session.commit()
 
     attempts = {"count": 0}

@@ -232,34 +232,28 @@ class AkshareFundDataSource(FundDataSource):
             "source": self.source_name,
         }
 
-    def get_asset_price_history(self, asset_code: str, asset_type: str = "stock") -> pd.DataFrame:
-        code = self._normalize_asset_code(asset_code)
+    def _fetch_listed_price_frame(self, code: str, asset_type: str, adjust: str) -> pd.DataFrame:
+        """按复权口径取原始行情表；``adjust=""`` 为不复权，``"qfq"`` 为前复权。"""
+        import akshare as ak
+
+        end_date = pd.Timestamp.today().strftime("%Y%m%d")
+        if asset_type == "stock":
+            return ak.stock_zh_a_hist(
+                symbol=code, period="daily", start_date="20100101", end_date=end_date, adjust=adjust
+            )
+        if asset_type == "etf":
+            return ak.fund_etf_hist_em(
+                symbol=code, period="daily", start_date="20100101", end_date=end_date, adjust=adjust
+            )
+        raise ValueError(f"Unsupported listed asset type: {asset_type}")
+
+    def _listed_close_frame(self, code: str, asset_type: str, adjust: str) -> pd.DataFrame:
+        """取数并投影为 (asset_code, price_date, close, daily_return) 三列框架。"""
         try:
-            import akshare as ak
-
-            end_date = pd.Timestamp.today().strftime("%Y%m%d")
-            if asset_type == "stock":
-                raw = ak.stock_zh_a_hist(
-                    symbol=code,
-                    period="daily",
-                    start_date="20100101",
-                    end_date=end_date,
-                    adjust="qfq",
-                )
-            elif asset_type == "etf":
-                raw = ak.fund_etf_hist_em(
-                    symbol=code,
-                    period="daily",
-                    start_date="20100101",
-                    end_date=end_date,
-                    adjust="qfq",
-                )
-            else:
-                raise ValueError(f"Unsupported listed asset type: {asset_type}")
+            raw = self._fetch_listed_price_frame(code, asset_type, adjust)
         except Exception as exc:
-            logger.error("Failed to fetch {} history for {}: {}", asset_type, code, exc)
+            logger.error("Failed to fetch {} history for {} (adjust={}): {}", asset_type, code, adjust, exc)
             raise ValueError(f"Failed to fetch {asset_type} history for {code}") from exc
-
         if raw is None or raw.empty:
             raise ValueError(f"No {asset_type} history returned for {code}")
 
@@ -280,6 +274,51 @@ class AkshareFundDataSource(FundDataSource):
         if return_col is None:
             df["daily_return"] = df["close"].pct_change()
         return df
+
+    def _fetch_raw_close_frame(self, code: str, asset_type: str) -> pd.DataFrame | None:
+        """尽力取不复权序列；失败返回 None（同步项仍按前复权落地，由质量步骤显性提示）。"""
+        try:
+            frame = self._listed_close_frame(code, asset_type, "")
+        except ValueError as exc:
+            logger.warning("Raw (unadjusted) close unavailable for {}: {}", code, exc)
+            return None
+        return frame.rename(columns={"close": "raw_close"})[["asset_code", "price_date", "raw_close"]]
+
+    def get_asset_price_history(self, asset_code: str, asset_type: str = "stock") -> pd.DataFrame:
+        """前复权（收益序列）+ 不复权（估值序列）双口径。"""
+        code = self._normalize_asset_code(asset_code)
+        df = self._listed_close_frame(code, asset_type, "qfq")
+        raw_frame = self._fetch_raw_close_frame(code, asset_type)
+        if raw_frame is None:
+            df["raw_close"] = None
+            return df
+        return df.merge(raw_frame, on=["asset_code", "price_date"], how="left")
+
+    def get_asset_raw_close_history(self, asset_code: str, asset_type: str = "stock") -> pd.DataFrame:
+        """只取不复权收盘价（供回填脚本使用）；失败抛 ValueError。"""
+        code = self._normalize_asset_code(asset_code)
+        try:
+            raw = self._fetch_listed_price_frame(code, asset_type, "")
+        except Exception as exc:
+            logger.error("Failed to fetch raw history for {}: {}", code, exc)
+            raise ValueError(f"Failed to fetch raw {asset_type} history for {code}") from exc
+        if raw is None or raw.empty:
+            raise ValueError(f"No raw {asset_type} history returned for {code}")
+        date_col = self._pick_column(raw, ["日期", "date"])
+        close_col = self._pick_column(raw, ["收盘", "close"])
+        df = pd.DataFrame(
+            {
+                "asset_code": code,
+                "price_date": pd.to_datetime(raw[date_col], errors="coerce").dt.date,
+                "raw_close": pd.to_numeric(raw[close_col], errors="coerce"),
+            }
+        )
+        return (
+            df.dropna(subset=["price_date", "raw_close"])
+            .drop_duplicates(["asset_code", "price_date"])
+            .sort_values("price_date")
+            .reset_index(drop=True)
+        )
 
     @staticmethod
     def _pick_column(df: pd.DataFrame, candidates: list[str]) -> str:
